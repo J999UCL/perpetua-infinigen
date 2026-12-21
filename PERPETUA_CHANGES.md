@@ -15,3 +15,4 @@ Main changes:
 - one-pass RGB-D sequence rendering
 - Blender 4.2 and empty-mesh compatibility fixes
 - stage progress reporting
+- upstream GitHub Actions workflows removed
