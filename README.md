@@ -1,3 +1,9 @@
+> [!NOTE]
+> **This is a modified version of [Infinigen](https://github.com/princeton-vl/infinigen), maintained for [Perpetua](https://github.com/J999UCL/perpetua).**
+> It adds generation hooks, indoor layout checks with retries, faster terrain
+> generation and one-pass RGB-D rendering. See
+> [PERPETUA_CHANGES.md](PERPETUA_CHANGES.md) for the full list. For the original
+> project, use the [upstream repository](https://github.com/princeton-vl/infinigen).
 
 <div align="center">
 <img src="docs/images/infinigen.png" width="300"></img>
