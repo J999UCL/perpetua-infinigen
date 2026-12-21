@@ -17,7 +17,15 @@ from infinigen.core.util.random import random_general as rg
 from infinigen.terrain.assets.caves import assets_to_data, caves_asset
 from infinigen.terrain.utils import random_int, random_int_large
 
+from .asset_generation import generate_assets
 from .core import Element
+
+
+def _create_cave_asset(task):
+    folder, seed = task
+    with FixedSeed(seed):
+        logging.info(f"creating cave asset {folder.name}")
+        caves_asset(folder)
 
 
 # this is a special element that only exists as an operation to other elements
@@ -82,16 +90,16 @@ class Caves(Element):
         self,
         on_the_fly_instances=5,
         reused_instances=0,
+        asset_workers=5,
     ):
         asset_paths = []
         if on_the_fly_instances > 0:
+            tasks = []
             for i in range(on_the_fly_instances):
-                if not (
-                    self.on_the_fly_asset_folder / str(i) / AssetFile.Finish
-                ).exists():
-                    with FixedSeed(int_hash(("Caves", self.assets_seed, i))):
-                        logging.info(f"creating cave #{i}")
-                        caves_asset(self.on_the_fly_asset_folder / f"{i}")
+                folder = self.on_the_fly_asset_folder / f"{i}"
+                if not (folder / AssetFile.Finish).exists():
+                    tasks.append((folder, int_hash(("Caves", self.assets_seed, i))))
+            generate_assets(tasks, _create_cave_asset, asset_workers)
         for i in range(on_the_fly_instances):
             asset_paths.append(self.on_the_fly_asset_folder / f"{i}")
         if reused_instances > 0:

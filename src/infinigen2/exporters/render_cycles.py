@@ -62,6 +62,7 @@ RENDER_CYCLES_PASS_TYPES = frozenset(
         ExportType.IMAGE_DENOISED,
         ExportType.IMAGE_HDR,
         ExportType.IMAGE_DENOISED_HDR,
+        ExportType.DEPTH,
         ExportType.MATERIAL_INDEX,
         ExportType.DIFFUSE_COLOR,
         ExportType.EMISSION,
@@ -300,6 +301,8 @@ def _render_cycles_impl(
     transmission_bounces: int = 2,
     render_output_subdir: str | None = None,
     denoise_mode: DenoiseMode = DenoiseMode.BEST,
+    persistent_data: bool | None = None,
+    validate_uv_coords: bool = True,
 ) -> dict[ExportType, list[Path]]:
     render_passes = [ensure_path_placeholders(rp) for rp in render_passes]
 
@@ -308,15 +311,18 @@ def _render_cycles_impl(
     )
     render_passes = [rp for rp in render_passes if rp.type != ExportType.CAMERA]
 
-    bpy.context.scene.render.engine = "CYCLES"
-    bpy.context.scene.render.use_overwrite = not render_skip_existing
-    bpy.context.scene.render.resolution_x = resolution[0]
-    bpy.context.scene.render.resolution_y = resolution[1]
-    bpy.context.scene.render.fps = frame_rate
-    bpy.context.scene.frame_start = frame_start
-    bpy.context.scene.frame_end = frame_end
-    bpy.context.scene.render.use_persistent_data = frame_end > frame_start
-    bpy.context.scene.camera = camera.item()
+    scene = bpy.context.scene
+    scene.render.engine = "CYCLES"
+    scene.render.use_overwrite = not render_skip_existing
+    scene.render.resolution_x = resolution[0]
+    scene.render.resolution_y = resolution[1]
+    scene.render.fps = frame_rate
+    scene.frame_start = frame_start
+    scene.frame_end = frame_end
+    scene.render.use_persistent_data = (
+        frame_end > frame_start if persistent_data is None else persistent_data
+    )
+    scene.camera = camera.item()
 
     adjust_camera_sensor(camera)
 
@@ -361,8 +367,10 @@ def _render_cycles_impl(
         bpy.context.scene.render.motion_blur_shutter = motion_blur_shutter
 
     # FLAT SHADING - TODO this should be temporary and reconsidered later
-    bpy.ops.object.select_all(action="SELECT")
-    bpy.ops.object.shade_flat()
+    if not scene.get("_infinigen_flat_shading_applied", False):
+        bpy.ops.object.select_all(action="SELECT")
+        bpy.ops.object.shade_flat()
+        scene["_infinigen_flat_shading_applied"] = True
 
     # DISPLACEMENT METHOD
     if displacement_mode not in [
@@ -400,6 +408,7 @@ def _render_cycles_impl(
     bpy.context.scene.render.filepath = render_filepath
     if autorender_pass is not None:
         bpy.context.scene.render.image_settings.color_mode = "RGB"
+        bpy.context.scene.render.image_settings.file_format = "JPEG"
 
     if ExportType.OBJECT_INDEX in pass_types:
         table = configure_object_index_table()
@@ -436,7 +445,8 @@ def _render_cycles_impl(
 
     assert_displacement_coords_safe(objects, displacement_mode)
     assert_shader_complexity_ok(objects)
-    assert_uv_coords_satisfied(objects)
+    if validate_uv_coords:
+        assert_uv_coords_satisfied(objects)
     replay = logger.getEffectiveLevel() <= logging.INFO
     with detect_cycles_errors(replay=replay):
         bpy.ops.render.render(animation=True)
@@ -492,6 +502,8 @@ def render_cycles(
     sample_clamp_direct: float = 10.0,
     transmission_bounces: int = 2,
     denoise_mode: DenoiseMode = DenoiseMode.BEST,
+    persistent_data: bool | None = None,
+    validate_uv_coords: bool = True,
 ) -> dict[ExportType, list[Path]]:
     unsupported = [
         rp for rp in render_passes if rp.type not in RENDER_CYCLES_PASS_TYPES
@@ -533,6 +545,8 @@ def render_cycles(
         sample_clamp_direct=sample_clamp_direct,
         transmission_bounces=transmission_bounces,
         denoise_mode=denoise_mode,
+        persistent_data=persistent_data,
+        validate_uv_coords=validate_uv_coords,
     )
 
 
@@ -567,6 +581,8 @@ def render_cycles_ground_truth(
     sample_clamp_direct: float = 10.0,
     transmission_bounces: int = 2,
     denoise_mode: DenoiseMode = DenoiseMode.BEST,
+    persistent_data: bool | None = None,
+    validate_uv_coords: bool = True,
 ) -> dict[ExportType, list[Path]]:
     unsupported = [
         rp for rp in render_passes if rp.type not in RENDER_CYCLES_GT_PASS_TYPES
@@ -610,4 +626,6 @@ def render_cycles_ground_truth(
             sample_clamp_direct=sample_clamp_direct,
             transmission_bounces=transmission_bounces,
             denoise_mode=denoise_mode,
+            persistent_data=persistent_data,
+            validate_uv_coords=validate_uv_coords,
         )

@@ -51,7 +51,9 @@ def get_expanded_fov(cam_pose0, cam_poses, fov):
 
 
 @gin.configurable
-def get_caminfo(cameras, relax=1.05):
+def get_caminfo(cameras, relax=1.05, camera_cache=None):
+    if camera_cache is not None:
+        return camera_cache.get_caminfo(cameras, relax)
     cam_poses = []
     fovs = []
     Ks = []

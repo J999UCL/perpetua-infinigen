@@ -6,6 +6,7 @@
 
 import logging
 import os
+import time
 from ctypes import c_int32
 from pathlib import Path
 
@@ -83,6 +84,13 @@ hidden_in_viewport = [ElementNames.Atmosphere]
 ASSET_ENV_VAR = "INFINIGEN_ASSET_FOLDER"
 
 
+def _default_snow_surface():
+    if snow_materials is None:
+        return []
+    snow = getattr(snow_materials, "Snow", None)
+    return [] if snow is None else [(snow, 1)]
+
+
 @gin.configurable
 def get_surface_type(surface, degrade_sdf_to_displacement=True):
     if not degrade_sdf_to_displacement:
@@ -105,8 +113,13 @@ def process_surface_input(_input, default):
 
 
 class OcMesher(UntexturedOcMesher):
-    def __init__(self, cameras, bounds, **kwargs):
-        UntexturedOcMesher.__init__(self, get_caminfo(cameras)[0], bounds, **kwargs)
+    def __init__(self, cameras, bounds, camera_cache=None, **kwargs):
+        UntexturedOcMesher.__init__(
+            self,
+            get_caminfo(cameras, camera_cache=camera_cache)[0],
+            bounds,
+            **kwargs,
+        )
 
     def __call__(self, kernels):
         sdf_kernels = [(lambda x, k0=k: k0(x)[Vars.SDF]) for k in kernels]
@@ -121,8 +134,13 @@ class OcMesher(UntexturedOcMesher):
 
 
 class CollectiveOcMesher(UntexturedOcMesher):
-    def __init__(self, cameras, bounds, **kwargs):
-        UntexturedOcMesher.__init__(self, get_caminfo(cameras)[0], bounds, **kwargs)
+    def __init__(self, cameras, bounds, camera_cache=None, **kwargs):
+        UntexturedOcMesher.__init__(
+            self,
+            get_caminfo(cameras, camera_cache=camera_cache)[0],
+            bounds,
+            **kwargs,
+        )
 
     def __call__(self, kernels):
         sdf_kernels = [
@@ -148,7 +166,7 @@ class Terrain:
         asset_folder,
         asset_version,
         on_the_fly_asset_folder="",
-        device="cpu",
+        device="cuda",
         main_terrain=TerrainNames.OpaqueTerrain,
         under_water=False,
         atmosphere=None,
@@ -209,7 +227,7 @@ class Terrain:
             "rock_collection": process_surface_input(
                 rock_collection, default=material_assignments.rock
             ),
-            "snow": process_surface_input(snow, default=[(snow_materials.Snow, 1)]),
+            "snow": process_surface_input(snow, default=_default_snow_surface()),
         }
 
         if Terrain.instance is not None:
@@ -272,6 +290,7 @@ class Terrain:
         cameras=None,
         main_terrain_only=False,
         remove_redundant_attrs=True,
+        camera_cache=None,
     ):
         meshes_dict = {}
         attributes_dict = {}
@@ -284,9 +303,17 @@ class Terrain:
             if opaque_elements != []:
                 attributes_dict[TerrainNames.OpaqueTerrain] = set()
                 if mesher_backend == "SphericalMesher":
-                    mesher = OpaqueSphericalMesher(cameras, self.bounds)
+                    mesher = OpaqueSphericalMesher(
+                        cameras,
+                        self.bounds,
+                        camera_cache=camera_cache,
+                    )
                 elif mesher_backend == "OcMesher":
-                    mesher = OcMesher(cameras, self.bounds)
+                    mesher = OcMesher(
+                        cameras,
+                        self.bounds,
+                        camera_cache=camera_cache,
+                    )
                 elif mesher_backend == "UniformMesher":
                     mesher = UniformMesher(self.populated_bounds)
                 else:
@@ -313,13 +340,17 @@ class Terrain:
                         special_args["inv_scale"] = 1
                     if mesher_backend == "SphericalMesher":
                         mesher = TransparentSphericalMesher(
-                            cameras, self.bounds, **special_args
+                            cameras,
+                            self.bounds,
+                            camera_cache=camera_cache,
+                            **special_args,
                         )
                     else:
                         mesher = OcMesher(
                             cameras,
                             self.bounds,
                             simplify_occluded=False,
+                            camera_cache=camera_cache,
                             **special_args,
                         )
                 elif mesher_backend == "UniformMesher":
@@ -343,10 +374,17 @@ class Terrain:
             if collective_transparent_elements != []:
                 attributes_dict[TerrainNames.CollectiveTransparentTerrain] = set()
                 if mesher_backend == "SphericalMesher":
-                    mesher = TransparentSphericalMesher(cameras, self.bounds)
+                    mesher = TransparentSphericalMesher(
+                        cameras,
+                        self.bounds,
+                        camera_cache=camera_cache,
+                    )
                 elif mesher_backend == "OcMesher":
                     mesher = CollectiveOcMesher(
-                        cameras, self.bounds, simplify_occluded=False
+                        cameras,
+                        self.bounds,
+                        simplify_occluded=False,
+                        camera_cache=camera_cache,
                     )
                 elif mesher_backend == "UniformMesher":
                     mesher = UniformMesher(self.populated_bounds)
@@ -471,22 +509,58 @@ class Terrain:
                     )
 
     @gin.configurable
-    def coarse_terrain(self):
-        coarse_meshes, attributes_dict = self.export(mesher_backend="UniformMesher")
+    def coarse_terrain(self, progress_callback=None):
+        def run_phase(name, fn, **metrics):
+            started = time.perf_counter()
+            if progress_callback is not None:
+                progress_callback("start", name, **metrics)
+            try:
+                return fn()
+            except BaseException as error:
+                if progress_callback is not None:
+                    progress_callback(
+                        "failure",
+                        name,
+                        wall_seconds=time.perf_counter() - started,
+                        error_type=type(error).__name__,
+                        error_message=str(error),
+                    )
+                raise
+            else:
+                if progress_callback is not None:
+                    progress_callback(
+                        "finish", name, wall_seconds=time.perf_counter() - started
+                    )
+
+        coarse_meshes, attributes_dict = run_phase(
+            "coarse_terrain.uniform_mesh", lambda: self.export(mesher_backend="UniformMesher")
+        )
         terrain_objs = {}
-        for name in coarse_meshes:
-            obj = coarse_meshes[name].export_blender(name)
-            if name != self.main_terrain:
-                terrain_objs[name] = obj
-            if name in hidden_in_viewport:
-                obj.hide_viewport = True
-        self.sample_surface_templates()
-        self.apply_surface_templates(attributes_dict)
-        self.surfaces_into_sdf()
+
+        def export_blender_meshes():
+            for name in coarse_meshes:
+                obj = coarse_meshes[name].export_blender(name)
+                if name != self.main_terrain:
+                    terrain_objs[name] = obj
+                if name in hidden_in_viewport:
+                    obj.hide_viewport = True
+
+        run_phase(
+            "coarse_terrain.export_blender_meshes",
+            export_blender_meshes,
+            mesh_count=len(coarse_meshes),
+        )
+        run_phase("coarse_terrain.sample_surface_templates", self.sample_surface_templates)
+        run_phase(
+            "coarse_terrain.apply_surface_templates",
+            lambda: self.apply_surface_templates(attributes_dict),
+        )
+        run_phase("coarse_terrain.surfaces_into_sdf", self.surfaces_into_sdf)
 
         # do second time to avoid surface application difference resulting in floating rocks
-        coarse_meshes, _ = self.export(
-            main_terrain_only=True, mesher_backend="UniformMesher"
+        coarse_meshes, _ = run_phase(
+            "coarse_terrain.final_uniform_mesh",
+            lambda: self.export(main_terrain_only=True, mesher_backend="UniformMesher"),
         )
         main_mesh = coarse_meshes[self.main_terrain]
 
@@ -498,20 +572,30 @@ class Terrain:
                 ]
                 < 0
             ).astype(np.float32)
-        main_unapplied = bpy.data.objects[self.main_terrain]
-        main_unapplied.name = self.main_terrain + "_unapplied"
-        main_unapplied.hide_render = True
-        main_unapplied.hide_viewport = True
-        terrain_objs[self.main_terrain] = main_obj = main_mesh.export_blender(
-            self.main_terrain
-        )
-        mat = main_unapplied.data.materials[0]
-        main_obj.data.materials.append(mat)
+        def export_main_terrain():
+            main_unapplied = bpy.data.objects[self.main_terrain]
+            main_unapplied.name = self.main_terrain + "_unapplied"
+            main_unapplied.hide_render = True
+            main_unapplied.hide_viewport = True
+            terrain_objs[self.main_terrain] = main_obj = main_mesh.export_blender(
+                self.main_terrain
+            )
+            mat = main_unapplied.data.materials[0]
+            main_obj.data.materials.append(mat)
+            return main_obj
+
+        main_obj = run_phase("coarse_terrain.export_final_mesh", export_main_terrain)
 
         self.terrain_objs = terrain_objs
-        for name in self.terrain_objs:
-            if name not in hidden_in_viewport:
+        run_phase(
+            "coarse_terrain.tag_meshes",
+            lambda: [
                 self.tag_terrain(self.terrain_objs[name])
+                for name in self.terrain_objs
+                if name not in hidden_in_viewport
+            ],
+            mesh_count=len(self.terrain_objs),
+        )
         return main_obj
 
     @gin.configurable
@@ -521,38 +605,78 @@ class Terrain:
         cameras,
         optimize_terrain_diskusage=True,
         mesher_backend="SphericalMesher",
+        camera_cache=None,
+        progress_callback=None,
     ):
-        # redo sampling to achieve attribute -> surface correspondance
-        self.sample_surface_templates()
-        if (self.on_the_fly_asset_folder / Assets.Ocean).exists():
-            with FixedSeed(int_hash(["Ocean", self.seed])):
-                ocean_asset(
-                    output_folder / Assets.Ocean,
-                    bpy.context.scene.frame_start,
-                    bpy.context.scene.frame_end,
-                    link_folder=self.on_the_fly_asset_folder / Assets.Ocean,
-                )
-        self.surfaces_into_sdf()
-        fine_meshes, _ = self.export(mesher_backend=mesher_backend, cameras=cameras)
-        for mesh_name in fine_meshes:
-            obj = fine_meshes[mesh_name].export_blender(mesh_name + "_fine")
-            if mesh_name not in hidden_in_viewport:
-                self.tag_terrain(obj)
-            if not optimize_terrain_diskusage:
-                object_to_copy_from = bpy.data.objects[mesh_name]
-                self.copy_materials_and_displacements(
-                    mesh_name,
-                    obj,
-                    object_to_copy_from,
-                    fine_meshes[mesh_name].blender_displacements,
-                )
+        def run_phase(name, fn):
+            started = time.perf_counter()
+            if progress_callback is not None:
+                progress_callback("start", name)
+            try:
+                return fn()
+            except BaseException as error:
+                if progress_callback is not None:
+                    progress_callback(
+                        "failure",
+                        name,
+                        wall_seconds=time.perf_counter() - started,
+                        error_type=type(error).__name__,
+                        error_message=str(error),
+                    )
+                raise
             else:
-                Mesh(obj=obj).save(output_folder / f"{mesh_name}.glb")
-                np.save(
-                    output_folder / f"{mesh_name}.b_displacement",
-                    fine_meshes[mesh_name].blender_displacements,
-                )
-                delete(obj)
+                if progress_callback is not None:
+                    progress_callback(
+                        "finish", name, wall_seconds=time.perf_counter() - started
+                    )
+
+        # redo sampling to achieve attribute -> surface correspondance
+        run_phase(
+            "fine_terrain.sample_surface_templates", self.sample_surface_templates
+        )
+        if (self.on_the_fly_asset_folder / Assets.Ocean).exists():
+            def add_ocean_asset():
+                with FixedSeed(int_hash(["Ocean", self.seed])):
+                    ocean_asset(
+                        output_folder / Assets.Ocean,
+                        bpy.context.scene.frame_start,
+                        bpy.context.scene.frame_end,
+                        link_folder=self.on_the_fly_asset_folder / Assets.Ocean,
+                    )
+
+            run_phase("fine_terrain.ocean_asset", add_ocean_asset)
+        run_phase("fine_terrain.surfaces_into_sdf", self.surfaces_into_sdf)
+        fine_meshes, _ = run_phase(
+            "fine_terrain.export",
+            lambda: self.export(
+                mesher_backend=mesher_backend,
+                cameras=cameras,
+                camera_cache=camera_cache,
+            ),
+        )
+
+        def export_blender_meshes():
+            for mesh_name in fine_meshes:
+                obj = fine_meshes[mesh_name].export_blender(mesh_name + "_fine")
+                if mesh_name not in hidden_in_viewport:
+                    self.tag_terrain(obj)
+                if not optimize_terrain_diskusage:
+                    object_to_copy_from = bpy.data.objects[mesh_name]
+                    self.copy_materials_and_displacements(
+                        mesh_name,
+                        obj,
+                        object_to_copy_from,
+                        fine_meshes[mesh_name].blender_displacements,
+                    )
+                else:
+                    Mesh(obj=obj).save(output_folder / f"{mesh_name}.glb")
+                    np.save(
+                        output_folder / f"{mesh_name}.b_displacement",
+                        fine_meshes[mesh_name].blender_displacements,
+                    )
+                    delete(obj)
+
+        run_phase("fine_terrain.export_blender_meshes", export_blender_meshes)
 
     def copy_materials_and_displacements(
         self, mesh_name, object_to_copy_to, object_to_copy_from, displacements

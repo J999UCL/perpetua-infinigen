@@ -4,7 +4,9 @@
 import argparse
 import itertools
 import logging
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Mapping, Sequence
 
 import bpy
 import gin
@@ -73,18 +75,54 @@ from infinigen.core.util.organization import Tags
 from infinigen.core.util.pipeline import RandomStageExecutor
 from infinigen.core.util.random import random_general, weighted_sample
 from infinigen.terrain import Terrain
+from infinigen_examples.generation_hooks import NatureTerrainResult
 
 logger = logging.getLogger(__name__)
 
 
 from infinigen.core.util import rrt
 
-__all__ = ["compose_nature", "populate_scene"]
+__all__ = [
+    "NatureCoarseState",
+    "compose_coarse_terrain",
+    "compose_nature",
+    "compose_nature_from_terrain",
+    "populate_scene",
+]
+
+
+@dataclass(frozen=True)
+class NatureCoarseState:
+    """Live state at the boundary between terrain and coarse nature."""
+
+    terrain: Any
+    terrain_mesh: Any
+    tag_dict: Mapping[str, int]
+    camera_rigs: Sequence[Any] | None = None
+    executor: RandomStageExecutor | None = None
 
 
 @gin.configurable
-def compose_nature(output_folder, scene_seed, **params):
-    p = pipeline.RandomStageExecutor(scene_seed, output_folder, params)
+def compose_nature(
+    output_folder,
+    scene_seed,
+    generation_hooks=None,
+    *,
+    terrain_state=None,
+    camera_rigs=None,
+    stop_after_terrain=False,
+    visibility_evaluator=None,
+    progress_callback=None,
+    **params,
+):
+    p = (
+        terrain_state.executor
+        if terrain_state is not None and terrain_state.executor is not None
+        else pipeline.RandomStageExecutor(
+            scene_seed, output_folder, params, progress_callback=progress_callback
+        )
+    )
+    p.progress_callback = progress_callback
 
     def add_coarse_terrain():
         terrain = Terrain(
@@ -92,21 +130,68 @@ def compose_nature(output_folder, scene_seed, **params):
             task="coarse",
             on_the_fly_asset_folder=output_folder / "assets",
         )
-        terrain_mesh = terrain.coarse_terrain()
+        terrain_mesh = terrain.coarse_terrain(progress_callback=progress_callback)
         density.set_tag_dict(terrain.tag_dict)
         return terrain, terrain_mesh
 
-    terrain, terrain_mesh = p.run_stage(
-        "terrain", add_coarse_terrain, use_chance=False, default=(None, None)
-    )
+    if terrain_state is None:
+        terrain, terrain_mesh = p.run_stage(
+            "terrain", add_coarse_terrain, use_chance=False, default=(None, None)
+        )
+        if terrain_mesh is None:
+            terrain_mesh = butil.create_noise_plane()
+            tag_dict = {}
+        else:
+            tag_dict = terrain.tag_dict
+    else:
+        terrain = terrain_state.terrain
+        terrain_mesh = terrain_state.terrain_mesh
+        tag_dict = terrain_state.tag_dict
+    density.set_tag_dict(tag_dict)
 
-    if terrain_mesh is None:
-        terrain_mesh = butil.create_noise_plane()
-        density.set_tag_dict({})
+    external_camera_rigs = (
+        tuple(camera_rigs)
+        if camera_rigs is not None
+        else (
+            None
+            if terrain_state is None or terrain_state.camera_rigs is None
+            else tuple(terrain_state.camera_rigs)
+        )
+    )
+    if terrain_state is None and generation_hooks is not None:
+        result = generation_hooks.after_terrain(terrain, terrain_mesh)
+        if not isinstance(result, NatureTerrainResult):
+            raise TypeError(
+                "after_terrain must return an infinigen_examples.generation_hooks."
+                "NatureTerrainResult"
+            )
+        terrain_mesh = result.terrain_mesh
+        if terrain_mesh is None:
+            raise ValueError("after_terrain returned no terrain mesh")
+        if result.camera_rigs is not None:
+            external_camera_rigs = tuple(result.camera_rigs)
+            if not external_camera_rigs:
+                raise ValueError("after_terrain returned an empty camera rig sequence")
+
+    live_state = NatureCoarseState(
+        terrain=terrain,
+        terrain_mesh=terrain_mesh,
+        tag_dict=tag_dict,
+        camera_rigs=external_camera_rigs,
+        executor=p,
+    )
+    if stop_after_terrain:
+        return live_state
 
     scene_bvh = mathutils.bvhtree.BVHTree.FromObject(
         terrain_mesh, bpy.context.evaluated_depsgraph_get()
     )
+
+    def terrain_placement_mask(stage, *args, **kwargs):
+        selection = density.placement_mask(*args, **kwargs)
+        if generation_hooks is not None:
+            selection = generation_hooks.filter_placement(stage, selection)
+        return selection
 
     land_domain = params.get("land_domain_tags")
     underwater_domain = params.get("underwater_domain_tags")
@@ -138,7 +223,9 @@ def compose_nature(output_folder, scene_seed, **params):
     def add_trees(terrain_mesh):
         for i, params in enumerate(tree_species_params):
             fac = trees.TreeFactory(np.random.randint(1e7), coarse=True)
-            selection = density.placement_mask(params["select_scale"], tag=land_domain)
+            selection = terrain_placement_mask(
+                "trees", params["select_scale"], tag=land_domain
+            )
             placement.scatter_placeholders_mesh(
                 terrain_mesh,
                 fac,
@@ -157,7 +244,8 @@ def compose_nature(output_folder, scene_seed, **params):
                 params.get("bush_density", uniform(0.03, 0.12)) / n_bush_species
             )
             fac = trees.BushFactory(int_hash((scene_seed, i)), coarse=True)
-            selection = density.placement_mask(
+            selection = terrain_placement_mask(
+                "bushes",
                 uniform(0.015, 0.2),
                 normal_thresh=0.3,
                 select_thresh=uniform(0.5, 0.6),
@@ -185,7 +273,8 @@ def compose_nature(output_folder, scene_seed, **params):
     def add_boulders(terrain_mesh):
         n_boulder_species = randint(1, params.get("max_boulder_species", 5))
         for i in range(n_boulder_species):
-            selection = density.placement_mask(
+            selection = terrain_placement_mask(
+                "boulders",
                 0.05, tag=nonliving_domain, select_thresh=uniform(0.55, 0.6)
             )
             fac = rocks.BoulderFactory(int_hash((scene_seed, i)), coarse=True)
@@ -203,7 +292,8 @@ def compose_nature(output_folder, scene_seed, **params):
     fluid.cached_fire_scenecomp_options(p, terrain_mesh, params, tree_species_params)
 
     def add_glowing_rocks(terrain_mesh):
-        selection = density.placement_mask(
+        selection = terrain_placement_mask(
+            "glowing_rocks",
             uniform(0.03, 0.3), normal_thresh=-1.1, select_thresh=0, tag=Tags.Cave
         )
         fac = rocks.GlowingRocksFactory(int_hash((scene_seed, 0)), coarse=True)
@@ -218,7 +308,9 @@ def compose_nature(output_folder, scene_seed, **params):
 
     def add_kelp(terrain_mesh):
         fac = monocot.KelpMonocotFactory(int_hash((scene_seed, 0)), coarse=True)
-        selection = density.placement_mask(scale=0.05, tag=underwater_domain)
+        selection = terrain_placement_mask(
+            "kelp", scale=0.05, tag=underwater_domain
+        )
         placement.scatter_placeholders_mesh(
             terrain_mesh,
             fac,
@@ -234,7 +326,8 @@ def compose_nature(output_folder, scene_seed, **params):
         n_cactus_species = randint(2, params.get("max_cactus_species", 4))
         for i in range(n_cactus_species):
             fac = cactus.CactusFactory(int_hash((scene_seed, i)), coarse=True)
-            selection = density.placement_mask(
+            selection = terrain_placement_mask(
+                "cactus",
                 scale=0.05, tag=land_domain, select_thresh=0.57
             )
             placement.scatter_placeholders_mesh(
@@ -251,6 +344,8 @@ def compose_nature(output_folder, scene_seed, **params):
     p.run_stage("cactus", add_cactus, terrain_mesh)
 
     def camera_preprocess():
+        if external_camera_rigs is not None:
+            return list(external_camera_rigs), None
         camera_rigs = cam_util.spawn_camera_rigs()
         scene_preprocessed = cam_util.camera_selection_preprocessing(
             terrain,
@@ -276,6 +371,8 @@ def compose_nature(output_folder, scene_seed, **params):
     primary_cams = [rig.children[0] for rig in camera_rigs]
 
     def pose_cameras():
+        if external_camera_rigs is not None:
+            return None
         poses = cam_traj.compute_poses(
             cam_rigs=camera_rigs,
             scene_preprocessed=scene_preprocessed,
@@ -316,11 +413,14 @@ def compose_nature(output_folder, scene_seed, **params):
         fac = fac_class(int_hash((scene_seed, 0)), bvh=scene_bvh, animation_mode="idle")
         n = params.get("max_ground_creatures", randint(1, 4))
         selection = (
-            density.placement_mask(
+            terrain_placement_mask(
+                "ground_creatures",
                 select_thresh=0, tag="beach", altitude_range=(-0.5, 0.5)
             )
             if fac_class is creatures.CrabFactory
-            else 1
+            else terrain_placement_mask(
+                "ground_creatures", select_thresh=0, tag=land_domain
+            )
         )
         col = placement.scatter_placeholders_mesh(
             target,
@@ -348,6 +448,8 @@ def compose_nature(output_folder, scene_seed, **params):
     pois += p.run_stage("flying_creatures", flying_creatures, default=[])
 
     def animate_cameras():
+        if external_camera_rigs is not None:
+            return None
         hidden_cols = [c for c in bpy.data.collections if c.hide_viewport]
         hidden_objs = [o for o in bpy.context.scene.objects if o.hide_viewport]
         for o in hidden_objs:
@@ -390,26 +492,58 @@ def compose_nature(output_folder, scene_seed, **params):
     )
 
     with logging_util.Timer("Compute coarse terrain frustrums"):
-        terrain_inview, *_ = split_in_view.split_inview(
-            terrain_mesh,
-            primary_cams,
-            verbose=True,
-            outofview=False,
-            vis_margin=2,
-            dist_max=params["inview_distance"],
-            hide_render=True,
-            suffix="inview",
-        )
-        terrain_near, *_ = split_in_view.split_inview(
-            terrain_mesh,
-            primary_cams,
-            verbose=True,
-            outofview=False,
-            vis_margin=2,
-            dist_max=params["near_distance"],
-            hide_render=True,
-            suffix="near",
-        )
+        if visibility_evaluator is None:
+            terrain_inview, *_ = split_in_view.split_inview(
+                terrain_mesh,
+                primary_cams,
+                verbose=True,
+                outofview=False,
+                vis_margin=2,
+                dist_max=params["inview_distance"],
+                hide_render=True,
+                suffix="inview",
+            )
+            terrain_near, *_ = split_in_view.split_inview(
+                terrain_mesh,
+                primary_cams,
+                verbose=True,
+                outofview=False,
+                vis_margin=2,
+                dist_max=params["near_distance"],
+                hide_render=True,
+                suffix="near",
+            )
+        else:
+            terrain_points = split_in_view.worldspace_points(terrain_mesh)
+            inview_distances, near_distances = visibility_evaluator.compute_many(
+                terrain_points,
+                (
+                    (params["inview_distance"], 2),
+                    (params["near_distance"], 2),
+                ),
+            )
+            terrain_inview, *_ = split_in_view.split_inview(
+                terrain_mesh,
+                primary_cams,
+                outofview=False,
+                vis_margin=2,
+                dist_max=params["inview_distance"],
+                hide_render=True,
+                suffix="inview",
+                points=terrain_points,
+                precomputed_distances=inview_distances,
+            )
+            terrain_near, *_ = split_in_view.split_inview(
+                terrain_mesh,
+                primary_cams,
+                outofview=False,
+                vis_margin=2,
+                dist_max=params["near_distance"],
+                hide_render=True,
+                suffix="near",
+                points=terrain_points,
+                precomputed_distances=near_distances,
+            )
 
         collider = butil.modify_mesh(
             butil.deep_clone_obj(terrain_near),
@@ -432,7 +566,8 @@ def compose_nature(output_folder, scene_seed, **params):
     def add_fish_school():
         n = random_general(params.get("max_fish_schools", 3))
         for i in range(n):
-            selection = density.placement_mask(
+            selection = terrain_placement_mask(
+                "fish_school",
                 0.1, select_thresh=0, tag=underwater_domain
             )
             fac = creatures.FishSchoolFactory(randint(1e7), bvh=terrain_inview_bvh)
@@ -450,7 +585,9 @@ def compose_nature(output_folder, scene_seed, **params):
 
     def add_bug_swarm():
         n = randint(1, params.get("max_bug_swarms", 3) + 1)
-        selection = density.placement_mask(0.1, select_thresh=0, tag=land_domain)
+        selection = terrain_placement_mask(
+            "bug_swarm", 0.1, select_thresh=0, tag=land_domain
+        )
         fac = creatures.AntSwarmFactory(
             randint(1e7), bvh=terrain_inview_bvh, coarse=True
         )
@@ -467,7 +604,8 @@ def compose_nature(output_folder, scene_seed, **params):
     p.run_stage("bug_swarm", add_bug_swarm)
 
     def add_rocks(target):
-        selection = density.placement_mask(
+        selection = terrain_placement_mask(
+            "rocks",
             scale=0.15,
             select_thresh=0.5,
             normal_thresh=0.7,
@@ -481,7 +619,8 @@ def compose_nature(output_folder, scene_seed, **params):
     p.run_stage("rocks", add_rocks, terrain_inview)
 
     def add_ground_leaves(target):
-        selection = density.placement_mask(
+        selection = terrain_placement_mask(
+            "ground_leaves",
             scale=0.1,
             select_thresh=0.52,
             normal_thresh=0.7,
@@ -495,7 +634,8 @@ def compose_nature(output_folder, scene_seed, **params):
 
     def add_ground_twigs(target):
         use_leaves = uniform() < 0.5
-        selection = density.placement_mask(
+        selection = terrain_placement_mask(
+            "ground_twigs",
             scale=0.15,
             select_thresh=0.55,
             normal_thresh=0.7,
@@ -510,7 +650,8 @@ def compose_nature(output_folder, scene_seed, **params):
     p.run_stage("ground_twigs", add_ground_twigs, terrain_near)
 
     def add_chopped_trees(target):
-        selection = density.placement_mask(
+        selection = terrain_placement_mask(
+            "chopped_trees",
             scale=0.15,
             select_thresh=uniform(0.55, 0.6),
             normal_thresh=0.7,
@@ -524,7 +665,8 @@ def compose_nature(output_folder, scene_seed, **params):
 
     def add_grass(target):
         select_max = params.get("grass_select_max", 0.5)
-        selection = density.placement_mask(
+        selection = terrain_placement_mask(
+            "grass",
             normal_dir=(0, 0, 1),
             scale=0.1,
             tag=land_domain,
@@ -537,12 +679,14 @@ def compose_nature(output_folder, scene_seed, **params):
     p.run_stage("grass", add_grass, terrain_inview)
 
     def add_monocots(target):
-        selection = density.placement_mask(
+        selection = terrain_placement_mask(
+            "monocots",
             normal_dir=(0, 0, 1), scale=0.2, tag=land_domain
         )
         # monocots.apply(terrain_inview, grass=True, selection=selection)
         monocots.Monocots().apply(terrain_inview, grass=True, selection=selection)
-        selection = density.placement_mask(
+        selection = terrain_placement_mask(
+            "monocots",
             normal_dir=(0, 0, 1),
             scale=0.2,
             select_thresh=0.55,
@@ -553,7 +697,8 @@ def compose_nature(output_folder, scene_seed, **params):
     p.run_stage("monocots", add_monocots, terrain_inview)
 
     def add_ferns(target):
-        selection = density.placement_mask(
+        selection = terrain_placement_mask(
+            "ferns",
             normal_dir=(0, 0, 1),
             scale=0.1,
             select_thresh=0.6,
@@ -566,7 +711,8 @@ def compose_nature(output_folder, scene_seed, **params):
     p.run_stage("ferns", add_ferns, terrain_inview)
 
     def add_flowers(target):
-        selection = density.placement_mask(
+        selection = terrain_placement_mask(
+            "flowers",
             normal_dir=(0, 0, 1),
             scale=0.01,
             select_thresh=0.6,
@@ -579,7 +725,8 @@ def compose_nature(output_folder, scene_seed, **params):
     p.run_stage("flowers", add_flowers, terrain_inview)
 
     def add_corals(target):
-        vertical_faces = density.placement_mask(
+        vertical_faces = terrain_placement_mask(
+            "corals",
             scale=0.15, select_thresh=uniform(0.44, 0.48)
         )
         # coral_reef.apply(
@@ -594,7 +741,8 @@ def compose_nature(output_folder, scene_seed, **params):
             tag=underwater_domain,
             density=params.get("coral_density", 2.5),
         )
-        horizontal_faces = density.placement_mask(
+        horizontal_faces = terrain_placement_mask(
+            "corals",
             scale=0.15, normal_thresh=-0.4, normal_thresh_high=0.4
         )
         # coral_reef.apply(
@@ -620,7 +768,8 @@ def compose_nature(output_folder, scene_seed, **params):
         "mushroom",
         lambda: ground_mushroom.Mushrooms().apply(
             terrain_near,
-            selection=density.placement_mask(
+            selection=terrain_placement_mask(
+                "mushroom",
                 scale=0.1, select_thresh=0.65, return_scalar=True, tag=land_domain
             ),
             density=params.get("mushroom_density", 2),
@@ -637,7 +786,8 @@ def compose_nature(output_folder, scene_seed, **params):
         # ),
         lambda: seaweed.Seaweed().apply(
             terrain_inview,
-            selection=density.placement_mask(
+            selection=terrain_placement_mask(
+                "seaweed",
                 scale=0.05, select_thresh=0.5, normal_thresh=0.4, tag=underwater_domain
             ),
         ),
@@ -652,7 +802,8 @@ def compose_nature(output_folder, scene_seed, **params):
         # ),
         lambda: urchin.Urchin().apply(
             terrain_inview,
-            selection=density.placement_mask(
+            selection=terrain_placement_mask(
+                "urchin",
                 scale=0.05, select_thresh=0.5, tag=underwater_domain
             ),
         ),
@@ -667,7 +818,8 @@ def compose_nature(output_folder, scene_seed, **params):
         # ),
         lambda: jellyfish.Jellyfish().apply(
             terrain_inview,
-            selection=density.placement_mask(
+            selection=terrain_placement_mask(
+                "jellyfish",
                 scale=0.05, select_thresh=0.5, tag=underwater_domain
             ),
         ),
@@ -683,7 +835,8 @@ def compose_nature(output_folder, scene_seed, **params):
         # ),
         lambda: seashells.Seashells().apply(
             terrain_near,
-            selection=density.placement_mask(
+            selection=terrain_placement_mask(
+                "seashells",
                 scale=0.05, select_thresh=0.5, tag="landscape,", return_scalar=True
             ),
         ),
@@ -698,7 +851,8 @@ def compose_nature(output_folder, scene_seed, **params):
         # ),
         lambda: pinecone.Pinecone().apply(
             terrain_near,
-            selection=density.placement_mask(
+            selection=terrain_placement_mask(
+                "pinecone",
                 scale=0.1, select_thresh=0.63, tag=land_domain
             ),
         ),
@@ -716,7 +870,8 @@ def compose_nature(output_folder, scene_seed, **params):
         # ),
         lambda: pine_needle.PineNeedle().apply(
             terrain_near,
-            selection=density.placement_mask(
+            selection=terrain_placement_mask(
+                "pine_needle",
                 scale=uniform(0.05, 0.2),
                 select_thresh=uniform(0.4, 0.55),
                 tag=land_domain,
@@ -737,7 +892,8 @@ def compose_nature(output_folder, scene_seed, **params):
         # ),
         lambda: decorative_plants.DecorativePlants().apply(
             terrain_near,
-            selection=density.placement_mask(
+            selection=terrain_placement_mask(
+                "decorative_plants",
                 scale=uniform(0.05, 0.2),
                 select_thresh=uniform(0.5, 0.65),
                 tag=land_domain,
@@ -821,6 +977,17 @@ def compose_nature(output_folder, scene_seed, **params):
 
     p.run_stage("tilted_river", add_tilted_river, use_chance=False)
 
+    if generation_hooks is not None:
+        p.run_stage(
+            "after_coarse_population",
+            generation_hooks.after_coarse_population,
+            terrain,
+            terrain_mesh,
+            camera_rigs,
+            use_chance=False,
+            gc=False,
+        )
+
     p.save_results(output_folder / "pipeline_coarse.csv")
     return {
         "height_offset": 0,
@@ -828,13 +995,67 @@ def compose_nature(output_folder, scene_seed, **params):
     }
 
 
+def compose_coarse_terrain(
+    output_folder,
+    scene_seed,
+    generation_hooks=None,
+    progress_callback=None,
+) -> NatureCoarseState:
+    """Generate coarse terrain and stop before camera-dependent nature stages."""
+
+    return compose_nature(
+        output_folder,
+        scene_seed,
+        generation_hooks=generation_hooks,
+        stop_after_terrain=True,
+        progress_callback=progress_callback,
+    )
+
+
+def compose_nature_from_terrain(
+    output_folder,
+    scene_seed,
+    terrain_state: NatureCoarseState,
+    *,
+    camera_rigs=None,
+    generation_hooks=None,
+    progress_callback=None,
+):
+    """Continue coarse nature composition from a live or restored terrain state."""
+
+    return compose_nature(
+        output_folder,
+        scene_seed,
+        generation_hooks=generation_hooks,
+        terrain_state=terrain_state,
+        camera_rigs=camera_rigs,
+        progress_callback=progress_callback,
+    )
+
+
 @gin.configurable
 def populate_scene(
-    output_folder: Path, scene_seed: int, camera_rigs: list[bpy.types.Object], **params
+    output_folder: Path,
+    scene_seed: int,
+    camera_rigs: list[bpy.types.Object],
+    visibility_evaluator=None,
+    progress_callback=None,
+    **params,
 ):
-    p = RandomStageExecutor(scene_seed, output_folder, params)
+    p = RandomStageExecutor(
+        scene_seed, output_folder, params, progress_callback=progress_callback
+    )
 
     primary_cams = [rig.children[0] for rig in camera_rigs]
+
+    def populate(factory_class, **kwargs):
+        return placement.populate_all(
+            factory_class,
+            primary_cams,
+            visibility_evaluator=visibility_evaluator,
+            progress_callback=progress_callback,
+            **kwargs,
+        )
 
     season = p.run_stage(
         "choose_season", trees.random_season, use_chance=False, default=[]
@@ -847,53 +1068,43 @@ def populate_scene(
         "populate_trees",
         use_chance=False,
         default=[],
-        fn=lambda: placement.populate_all(
-            trees.TreeFactory, primary_cams, season=season, vis_cull=4
-        ),
+        fn=lambda: populate(trees.TreeFactory, season=season, vis_cull=4),
     )  # ,
     # meshing_camera=camera, adapt_mesh_method='subdivide', cam_meshing_max_dist=8))
     populated["boulders"] = p.run_stage(
         "populate_boulders",
         use_chance=False,
         default=[],
-        fn=lambda: placement.populate_all(
-            rocks.BoulderFactory, primary_cams, vis_cull=3
-        ),
+        fn=lambda: populate(rocks.BoulderFactory, vis_cull=3),
     )  # ,
     # meshing_camera=camera, adapt_mesh_method='subdivide', cam_meshing_max_dist=8))
     populated["bushes"] = p.run_stage(
         "populate_bushes",
         use_chance=False,
-        fn=lambda: placement.populate_all(
-            trees.BushFactory, primary_cams, vis_cull=1, adapt_mesh_method="subdivide"
+        fn=lambda: populate(
+            trees.BushFactory, vis_cull=1, adapt_mesh_method="subdivide"
         ),
     )
     p.run_stage(
         "populate_kelp",
         use_chance=False,
-        fn=lambda: placement.populate_all(
-            monocot.KelpMonocotFactory, primary_cams, vis_cull=5
-        ),
+        fn=lambda: populate(monocot.KelpMonocotFactory, vis_cull=5),
     )
     populated["cactus"] = p.run_stage(
         "populate_cactus",
         use_chance=False,
-        fn=lambda: placement.populate_all(
-            cactus.CactusFactory, primary_cams, vis_cull=6
-        ),
+        fn=lambda: populate(cactus.CactusFactory, vis_cull=6),
     )
     p.run_stage(
         "populate_clouds",
         use_chance=False,
-        fn=lambda: placement.populate_all(
-            cloud.CloudFactory, primary_cams, dist_cull=None, vis_cull=None
-        ),
+        fn=lambda: populate(cloud.CloudFactory, dist_cull=None, vis_cull=None),
     )
     p.run_stage(
         "populate_glowing_rocks",
         use_chance=False,
-        fn=lambda: placement.populate_all(
-            rocks.GlowingRocksFactory, primary_cams, dist_cull=None, vis_cull=None
+        fn=lambda: populate(
+            rocks.GlowingRocksFactory, dist_cull=None, vis_cull=None
         ),
     )
 
@@ -901,9 +1112,8 @@ def populate_scene(
         "populate_cached_fire_trees",
         use_chance=False,
         default=[],
-        fn=lambda: placement.populate_all(
+        fn=lambda: populate(
             fluid.CachedTreeFactory,
-            primary_cams,
             season=season,
             vis_cull=4,
             dist_cull=70,
@@ -914,9 +1124,8 @@ def populate_scene(
         "populate_cached_fire_boulders",
         use_chance=False,
         default=[],
-        fn=lambda: placement.populate_all(
+        fn=lambda: populate(
             fluid.CachedBoulderFactory,
-            primary_cams,
             vis_cull=3,
             dist_cull=70,
             cache_system=fire_cache_system,
@@ -925,9 +1134,8 @@ def populate_scene(
     populated["cached_fire_bushes"] = p.run_stage(
         "populate_cached_fire_bushes",
         use_chance=False,
-        fn=lambda: placement.populate_all(
+        fn=lambda: populate(
             fluid.CachedBushFactory,
-            primary_cams,
             vis_cull=1,
             adapt_mesh_method="subdivide",
             cache_system=fire_cache_system,
@@ -936,9 +1144,8 @@ def populate_scene(
     populated["cached_fire_cactus"] = p.run_stage(
         "populate_cached_fire_cactus",
         use_chance=False,
-        fn=lambda: placement.populate_all(
+        fn=lambda: populate(
             fluid.CachedCactusFactory,
-            primary_cams,
             vis_cull=6,
             cache_system=fire_cache_system,
         ),
@@ -1011,7 +1218,7 @@ def populate_scene(
         p.run_stage(
             f"populate_{k}",
             use_chance=False,
-            fn=lambda: placement.populate_all(fac, cameras=None),
+            fn=lambda: populate(fac),
         )
 
     fire_warmup = params.get("fire_warmup", 50)

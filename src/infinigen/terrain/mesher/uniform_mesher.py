@@ -214,7 +214,9 @@ class UniformMesher:
             M = NM[1]
 
         if N == 0:
-            return Mesh()
+            mesh = Mesh()
+            write_attributes(kernels, mesh)
+            return mesh
 
         if self.verbose:
             print(f"Coarse mesh has {N} vertices and {M} faces")

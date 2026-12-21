@@ -54,7 +54,14 @@ def sample_home_constraint_params():
 
 
 @gin.configurable
-def home_room_constraints(has_fewer_rooms=False):
+def home_room_constraints(
+    has_fewer_rooms=False,
+    kitchen_area=20.0,
+    bedroom_area=40.0,
+    living_room_area=40.0,
+    dining_room_area=20.0,
+    bathroom_area=8.0,
+):
     constraints = OrderedDict()
     score_terms = OrderedDict()
 
@@ -351,22 +358,22 @@ def home_room_constraints(has_fewer_rooms=False):
         .minimize(weight=5.0)
         + (
             rooms[Semantics.Kitchen].sum(
-                lambda r: (r.area() / 20).log().hinge(0, 0.4).pow(2)
+                lambda r: (r.area() / kitchen_area).log().hinge(0, 0.4).pow(2)
             )
             + rooms[Semantics.Bedroom].sum(
-                lambda r: (r.area() / 40).log().hinge(0, 0.4).pow(2)
+                lambda r: (r.area() / bedroom_area).log().hinge(0, 0.4).pow(2)
             )
             + rooms[Semantics.LivingRoom].sum(
-                lambda r: (r.area() / 40).log().hinge(0, 0.4).pow(2)
+                lambda r: (r.area() / living_room_area).log().hinge(0, 0.4).pow(2)
             )
             + rooms[Semantics.DiningRoom].sum(
-                lambda r: (r.area() / 20).log().hinge(0, 0.4).pow(2)
+                lambda r: (r.area() / dining_room_area).log().hinge(0, 0.4).pow(2)
             )
             + rooms[Semantics.Closet].sum(
                 lambda r: (r.area() / 5).log().hinge(0, 0.4).pow(2)
             )
             + rooms[Semantics.Bathroom].sum(
-                lambda r: (r.area() / 8).log().hinge(0, 0.4).pow(2)
+                lambda r: (r.area() / bathroom_area).log().hinge(0, 0.4).pow(2)
             )
             + rooms[Semantics.Utility].sum(
                 lambda r: (r.area() / 5).log().hinge(0, 0.4).pow(2)
@@ -762,7 +769,7 @@ def home_furniture_constraints():
     ceillights = lights[lamp.CeilingLightFactory]
 
     constraints["ceiling_lights"] = rooms.all(
-        lambda r: (ceillights.related_to(r, cu.hanging).count().in_range(1, 4))
+        lambda r: (ceillights.related_to(r, cu.hanging).count().in_range(1, 8))
     )
     score_terms["ceiling_lights"] = rooms.mean(
         lambda r: (

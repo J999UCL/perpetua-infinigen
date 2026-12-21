@@ -51,7 +51,7 @@ class RoomConstants:
     def global_params(
         self,
         unit=0.5,
-        segment_margin=1.4,
+        segment_margin=2.0,
         wall_thickness=("uniform", 0.2, 0.3),
         wall_height=("uniform", 2.8, 3.2),
     ):
@@ -64,12 +64,14 @@ class RoomConstants:
             "wall_height": wall_height,
         }
 
+    @gin.configurable(module="RoomConstants")
     def door_params(
-        self, door_width_ratio=("uniform", 0.7, 0.8), door_size=("uniform", 2.0, 2.4)
+        self, door_width=("uniform", 1.4, 1.6), door_size=("uniform", 2.0, 2.4)
     ):
-        door_width = (self.segment_margin - self.wall_thickness) * rg(door_width_ratio)
+        door_width = rg(door_width)
         assert door_width > 0
         door_margin = (self.segment_margin - door_width) / 2
+        assert door_margin > 0
         door_size = rg(door_size)
         return {
             "door_width": door_width,

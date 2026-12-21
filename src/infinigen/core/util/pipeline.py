@@ -6,6 +6,7 @@
 
 import logging
 import os
+import time
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -21,12 +22,17 @@ logger = logging.getLogger(__name__)
 
 
 class RandomStageExecutor:
-    def __init__(self, scene_seed, output_folder: Path, params):
+    def __init__(self, scene_seed, output_folder: Path, params, progress_callback=None):
         self.scene_seed = scene_seed
         self.output_folder = output_folder
         self.params = params
+        self.progress_callback = progress_callback
 
         self.results = []
+
+    def _report_progress(self, event, stage, **details):
+        if self.progress_callback is not None:
+            self.progress_callback(event, stage, **details)
 
     def _should_run_stage(self, name, use_chance, prereq):
         if prereq is not None:
@@ -73,8 +79,12 @@ class RandomStageExecutor:
                     "mem_at_finish": mem_usage,
                     "obj_count": count_objects(),
                     "instance_count": count_instance(),
+                    "execution_seconds": 0.0,
+                    "cleanup_seconds": 0.0,
+                    "total_seconds": 0.0,
                 }
             )
+            self._report_progress("skip", name)
             return default
 
         gc_context = GarbageCollect() if gc else nullcontext()
@@ -84,17 +94,58 @@ class RandomStageExecutor:
             seed = int_hash((self.scene_seed, name))
         logger.debug(f"run_stage({name=}) using {seed=}")
 
-        with FixedSeed(seed):
-            with Timer(name), gc_context:
-                ret = fn(*args, **kwargs)
-                mem_usage = psutil.Process(os.getpid()).memory_info().rss
-                self.results.append(
-                    {
-                        "name": name,
-                        "ran": will_run,
-                        "mem_at_finish": mem_usage,
-                        "obj_count": count_objects(),
-                        "instance_count": count_instance(),
-                    }
-                )
-                return ret
+        started = time.perf_counter()
+        execution_started = None
+        execution_finished = None
+        try:
+            with FixedSeed(seed):
+                with Timer(name), gc_context:
+                    execution_started = time.perf_counter()
+                    self._report_progress("start", name, seed=seed)
+                    ret = fn(*args, **kwargs)
+                    execution_finished = time.perf_counter()
+                    execution_seconds = execution_finished - execution_started
+        except BaseException as error:
+            now = time.perf_counter()
+            self._report_progress(
+                "failure",
+                name,
+                seed=seed,
+                execution_seconds=(
+                    None if execution_started is None else now - execution_started
+                ),
+                total_seconds=now - started,
+                error_type=type(error).__name__,
+                error_message=str(error),
+            )
+            raise
+        finished = time.perf_counter()
+        setup_seconds = execution_started - started
+        cleanup_seconds = finished - execution_finished
+        mem_usage = psutil.Process(os.getpid()).memory_info().rss
+        self._report_progress(
+            "finish",
+            name,
+            seed=seed,
+            setup_seconds=setup_seconds,
+            execution_seconds=execution_seconds,
+            cleanup_seconds=cleanup_seconds,
+            total_seconds=finished - started,
+            mem_at_finish=mem_usage,
+            obj_count=count_objects(),
+            instance_count=count_instance(),
+        )
+        self.results.append(
+            {
+                "name": name,
+                "ran": will_run,
+                "mem_at_finish": mem_usage,
+                "obj_count": count_objects(),
+                "instance_count": count_instance(),
+                "setup_seconds": setup_seconds,
+                "execution_seconds": execution_seconds,
+                "cleanup_seconds": cleanup_seconds,
+                "total_seconds": finished - started,
+            }
+        )
+        return ret

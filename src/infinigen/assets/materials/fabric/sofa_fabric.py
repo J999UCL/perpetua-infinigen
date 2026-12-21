@@ -15,9 +15,11 @@ __all__ = ["SofaFabric", "shader_sofa_fabric"]
 def shader_sofa_fabric(nw: NodeWrangler, scale=1, strength=0.01, **kwargs):
     # Code generated using version 2.6.4 of the node_transpiler
 
-    attribute = nw.new_node(Nodes.Attribute, attrs={"attribute_name": "UVMap"})
-    attribute = nw.new_node(
-        Nodes.Mapping, [attribute], input_kwargs={"Scale": [scale] * 3}
+    texture_coordinate = nw.new_node(Nodes.TextureCoord)
+    texture_coordinate = nw.new_node(
+        Nodes.Mapping,
+        [texture_coordinate.outputs["UV"]],
+        input_kwargs={"Scale": [scale] * 3},
     )
 
     rgb = nw.new_node(Nodes.RGB)
@@ -31,7 +33,7 @@ def shader_sofa_fabric(nw: NodeWrangler, scale=1, strength=0.01, **kwargs):
     brick_texture = nw.new_node(
         Nodes.BrickTexture,
         input_kwargs={
-            "Vector": attribute.outputs["Vector"],
+            "Vector": texture_coordinate.outputs["Vector"],
             "Color1": rgb,
             "Color2": brightness_contrast,
             "Scale": 276.9800,
@@ -69,7 +71,6 @@ class SofaFabric:
 
     def generate(self):
         strength = log_uniform(0.005, 0.01)
-        # unwrap_faces(obj, selection) # TODO need to integrate UVs
         return surface.shaderfunc_to_material(shader_sofa_fabric, strength=strength)
 
     __call__ = generate

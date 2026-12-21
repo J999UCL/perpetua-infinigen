@@ -34,9 +34,11 @@ class FloorPlanSolver:
         floor_plan="",
         n_divide_trials=100,
         iters_mult=200,
+        progress_callback=None,
         **kwargs,
     ):
         self.factory_seed = factory_seed
+        self.progress_callback = progress_callback
         with FixedSeed(factory_seed):
             self.constants = consgraph.constants
             self.consgraph = consgraph
@@ -164,6 +166,9 @@ class FloorPlanSolver:
         consgraph.constraints["graph"] = cl.graph_coherent(self.consgraph.constants)
         score, _ = evaluate_problem(consgraph, state, memo={})
         it = self.iter_per_room * sum(len(g) for g in self.graphs)
+        progress_interval = max(1, (it + 19) // 20)
+        if self.progress_callback is not None:
+            self.progress_callback(0, it)
         with tqdm(total=it, desc="Sampling solutions") as pbar:
             while pbar.n < it:
                 state_ = self.solver.perturb_state(state)
@@ -174,4 +179,8 @@ class FloorPlanSolver:
                     score = score_
                 pbar.update(1)
                 pbar.set_postfix(score=score)
+                if self.progress_callback is not None and (
+                    pbar.n == it or pbar.n % progress_interval == 0
+                ):
+                    self.progress_callback(pbar.n, it)
         return state

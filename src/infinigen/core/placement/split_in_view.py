@@ -112,6 +112,7 @@ def compute_inview_distances(
     frame_start=None,
     frame_end=None,
     verbose=False,
+    visibility_evaluator=None,
 ):
     """
     Compute the minimum distance of each point to any of the cameras in the scene.
@@ -129,6 +130,13 @@ def compute_inview_distances(
     """
 
     assert len(points.shape) == 2 and points.shape[-1] == 3
+
+    if visibility_evaluator is not None:
+        return visibility_evaluator.compute(
+            points,
+            dist_max=dist_max,
+            vis_margin=vis_margin,
+        )
 
     if frame_start is None:
         frame_start = bpy.context.scene.frame_start
@@ -170,6 +178,14 @@ def compute_inview_distances(
     return mask, min_dists, min_vis_dists
 
 
+def worldspace_points(obj: bpy.types.Object):
+    assert obj.type == "MESH"
+    bpy.context.view_layer.update()
+    verts = np.zeros((len(obj.data.vertices), 3))
+    obj.data.vertices.foreach_get("co", verts.reshape(-1))
+    return butil.apply_matrix_world(obj, verts)
+
+
 def split_inview(
     obj: bpy.types.Object,
     cameras: list[bpy.types.Object],
@@ -181,23 +197,27 @@ def split_inview(
     verbose=False,
     hide_render=None,
     suffix=None,
+    visibility_evaluator=None,
+    points=None,
+    precomputed_distances=None,
     **kwargs,
 ):
     assert obj.type == "MESH"
 
-    bpy.context.view_layer.update()
-    verts = np.zeros((len(obj.data.vertices), 3))
-    obj.data.vertices.foreach_get("co", verts.reshape(-1))
-    verts = butil.apply_matrix_world(obj, verts)
-
-    mask, dists, vis_dists = compute_inview_distances(
-        verts,
-        cameras,
-        dist_max=dist_max,
-        vis_margin=vis_margin,
-        verbose=verbose,
-        **kwargs,
-    )
+    if points is None:
+        points = worldspace_points(obj)
+    if precomputed_distances is None:
+        mask, dists, vis_dists = compute_inview_distances(
+            points,
+            cameras,
+            dist_max=dist_max,
+            vis_margin=vis_margin,
+            verbose=verbose,
+            visibility_evaluator=visibility_evaluator,
+            **kwargs,
+        )
+    else:
+        mask, dists, vis_dists = precomputed_distances
 
     logger.debug(f"split_inview {suffix=} {dist_max=} {vis_margin=} {mask.mean()=:.2f}")
 

@@ -239,8 +239,10 @@ def configure_render_cycles(
         bpy.context.scene.render.use_persistent_data = True
 
 
-def configure_cycles_devices(use_gpu=True):
+def configure_cycles_devices(use_gpu=True, device_type=None):
     if use_gpu is False:
+        if device_type not in {None, "CPU"}:
+            raise ValueError(f"Cannot request {device_type=} with {use_gpu=}")
         logger.info(f"Job will use CPU-only due to {use_gpu=}")
         bpy.context.scene.cycles.device = "CPU"
         return
@@ -257,9 +259,21 @@ def configure_cycles_devices(use_gpu=True):
 
     types = list(d.type for d in prefs.devices)
 
-    types = sorted(types, key=CYCLES_GPUTYPES_PREFERENCE.index)
-    logger.info(f"Available devices have {types=}")
-    use_device_type = types[0]
+    if device_type is not None:
+        if device_type == "CPU":
+            bpy.context.scene.cycles.device = "CPU"
+            for d in prefs.devices:
+                d.use = d.type == "CPU"
+            return [d for d in prefs.devices if d.use]
+        if device_type not in types:
+            raise RuntimeError(
+                f"Requested Cycles backend {device_type!r} is unavailable; found {types}"
+            )
+        use_device_type = device_type
+    else:
+        types = sorted(types, key=CYCLES_GPUTYPES_PREFERENCE.index)
+        logger.info(f"Available devices have {types=}")
+        use_device_type = types[0]
 
     if use_device_type == "CPU":
         logger.warning(f"Job will use CPU-only, only found {types=}")

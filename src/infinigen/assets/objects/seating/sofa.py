@@ -9,6 +9,7 @@ import numpy as np
 from numpy.random import uniform
 
 from infinigen.assets.composition import material_assignments
+from infinigen.assets.utils.uv import unwrap_faces
 from infinigen.core import surface, tagging
 from infinigen.core import tags as t
 from infinigen.core.nodes import node_utils
@@ -1453,6 +1454,7 @@ class SofaFactory(AssetFactory):
         )
         tagging.tag_system.relabel_obj(obj)
 
+        unwrap_faces(obj)
         surface.assign_material(obj, self.sofa_fabric)
         return obj
 

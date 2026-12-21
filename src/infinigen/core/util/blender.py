@@ -890,7 +890,9 @@ def object_to_vertex_attributes(obj):
             len(obj.data.vertices) * DATATYPE_DIMS[type_key], dtype=np.float32
         )
         obj.data.attributes[attr].data.foreach_get(DATATYPE_FIELDS[type_key], tmp)
-        vertex_attributes[attr] = tmp.reshape((len(obj.data.vertices), -1))
+        vertex_attributes[attr] = tmp.reshape(
+            (len(obj.data.vertices), DATATYPE_DIMS[type_key])
+        )
     return vertex_attributes
 
 

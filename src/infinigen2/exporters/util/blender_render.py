@@ -55,8 +55,8 @@ class ViewLayerPass:
 
 BLENDER_VIEWLAYER_PASS_CONFIG = {
     # RGB
-    ExportType.IMAGE: ViewLayerPass("use_pass_combined", "noisy_image", ".png"),
-    ExportType.IMAGE_DENOISED: ViewLayerPass("use_pass_combined", "image", ".png"),
+    ExportType.IMAGE: ViewLayerPass("use_pass_combined", "noisy_image", ".jpg"),
+    ExportType.IMAGE_DENOISED: ViewLayerPass("use_pass_combined", "image", ".jpg"),
     ExportType.IMAGE_HDR: ViewLayerPass("use_pass_combined", "noisy_image", ".exr"),
     ExportType.IMAGE_DENOISED_HDR: ViewLayerPass("use_pass_combined", "image", ".exr"),
     # 3D
@@ -313,8 +313,8 @@ def postprocess_renderpass_frame(
 ) -> Path:
     if (
         from_path == to_path
-        # currently there is no possible need to re-load a png, so we can skip it to save disk ops
-        and from_path.suffix in {".png", ".exr"}
+        # currently there is no possible need to re-load a png/jpg, so we can skip it to save disk ops
+        and from_path.suffix in {".png", ".jpg", ".exr"}
     ):
         if not from_path.exists():
             raise FileNotFoundError(f"Expected {from_path} to already exist")

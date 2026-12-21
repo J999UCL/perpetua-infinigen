@@ -43,6 +43,7 @@ from infinigen.core.util import blender as butil
 from infinigen.core.util import camera as cam_util
 from infinigen.core.util import ocmesher_utils, pipeline
 from infinigen.core.util.imu import save_imu_tum_files
+from infinigen.core.util.math import int_hash
 from infinigen.core.util.test_utils import (
     import_item,
     load_txt_list,
@@ -51,6 +52,11 @@ from infinigen.terrain import Terrain
 from infinigen.tools.convert_displacement import convert_shader_displacement
 from infinigen_examples.constraints import home as home_constraints
 from infinigen_examples.constraints import util as cu
+from infinigen_examples.generation_hooks import (
+    IndoorGenerationContext,
+    IndoorGenerationHooks,
+    IndoorRoomLayoutContext,
+)
 from infinigen_examples.util.generate_indoors_util import (
     apply_greedy_restriction,
     create_outdoor_backdrop,
@@ -137,8 +143,26 @@ all_vars = [cu.variable_room, cu.variable_obj]
 
 
 @gin.configurable
-def compose_indoors(output_folder: Path, scene_seed: int, **overrides):
-    p = pipeline.RandomStageExecutor(scene_seed, output_folder, overrides)
+def compose_indoors(
+    output_folder: Path,
+    scene_seed: int,
+    generation_hooks: IndoorGenerationHooks | None = None,
+    layout_only: bool = False,
+    layout_validation_mode: str = "none",
+    layout_validation_max_attempts: int = 1,
+    layout_minimum_area_m2: float = 0.0,
+    layout_minimum_expressive_fraction: float = 0.0,
+    layout_expressive_clearance_m: float = 1.25,
+    layout_minimum_expressive_square_side_m: float = 0.0,
+    progress_callback=None,
+    **overrides,
+):
+    p = pipeline.RandomStageExecutor(
+        scene_seed,
+        output_folder,
+        overrides,
+        progress_callback=progress_callback,
+    )
 
     logger.debug(overrides)
 
@@ -152,11 +176,15 @@ def compose_indoors(output_folder: Path, scene_seed: int, **overrides):
         # placement.density.set_tag_dict(terrain.tag_dict)
         return terrain, terrain_mesh
 
-    terrain, terrain_mesh = p.run_stage(
-        "terrain", add_coarse_terrain, use_chance=False, default=(None, None)
-    )
-
-    p.run_stage("sky_lighting", lighting.sky_lighting.add_lighting, use_chance=False)
+    if layout_only:
+        terrain, terrain_mesh = None, None
+    else:
+        terrain, terrain_mesh = p.run_stage(
+            "terrain", add_coarse_terrain, use_chance=False, default=(None, None)
+        )
+        p.run_stage(
+            "sky_lighting", lighting.sky_lighting.add_lighting, use_chance=False
+        )
 
     consgraph = home_constraints.home_furniture_constraints()
     consgraph_rooms = home_constraints.home_room_constraints()
@@ -185,26 +213,148 @@ def compose_indoors(output_folder: Path, scene_seed: int, **overrides):
         logger.info(f"Restricting to {restrict_parent_rooms}")
         apply_greedy_restriction(stages, restrict_parent_rooms, cu.variable_room)
 
-    solver = Solver(output_folder=output_folder)
+    if layout_validation_mode not in {"none", "single", "multi"}:
+        raise ValueError("layout_validation_mode must be none, single, or multi")
+    if layout_validation_max_attempts < 1:
+        raise ValueError("layout_validation_max_attempts must be positive")
+    validate_layout = layout_validation_mode != "none" and generation_hooks is not None
 
     def solve_rooms():
-        return solver.solve_rooms(scene_seed, consgraph_rooms, stages["rooms"])
+        nonlocal accepted_layout, solver
+        initial_objects = set(bpy.data.objects)
+        for attempt in range(layout_validation_max_attempts):
+            if attempt:
+                butil.delete(
+                    [obj for obj in bpy.data.objects if obj not in initial_objects]
+                )
+            candidate_solver = Solver(output_folder=output_folder)
 
+            def report_room_annealing(completed, total):
+                p._report_progress(
+                    "annealing",
+                    "solve_rooms",
+                    completed=completed,
+                    total=total,
+                    attempt=attempt + 1,
+                    attempts=layout_validation_max_attempts,
+                )
+
+            attempt_seed = int_hash((scene_seed, "layout-attempt", attempt))
+            candidate_state = candidate_solver.solve_rooms(
+                attempt_seed,
+                consgraph_rooms,
+                stages["rooms"],
+                progress_callback=report_room_annealing,
+            )
+            candidate_assignments = list(
+                greedy.iterate_assignments(
+                    stages["on_floor_freestanding"],
+                    candidate_state,
+                    [cu.variable_room],
+                    limits,
+                )
+            )
+            candidate_room_ids = [
+                assignment[cu.variable_room] for assignment in candidate_assignments
+            ]
+            candidate_rooms = [
+                candidate_state.objs[room_id].obj for room_id in candidate_room_ids
+            ]
+            candidate_layout = IndoorRoomLayoutContext(
+                output_folder=output_folder,
+                scene_seed=attempt_seed,
+                attempt=attempt,
+                state=candidate_state,
+                solver=candidate_solver,
+                solved_rooms=candidate_rooms,
+                solved_room_ids=candidate_room_ids,
+                validation_mode=layout_validation_mode,
+                minimum_area_m2=layout_minimum_area_m2,
+                minimum_expressive_fraction=layout_minimum_expressive_fraction,
+                expressive_clearance_m=layout_expressive_clearance_m,
+                minimum_expressive_square_side_m=(
+                    layout_minimum_expressive_square_side_m
+                ),
+            )
+            accepted = not validate_layout or generation_hooks.accept_room_layout(
+                candidate_layout
+            )
+            if accepted:
+                accepted_layout = candidate_layout
+                solver = candidate_solver
+                return candidate_state
+        raise ValueError(
+            f"no acceptable room layout after {layout_validation_max_attempts} attempts"
+        )
+
+    accepted_layout: IndoorRoomLayoutContext | None = None
+    solver: Solver | None = None
     state: state_def.State = p.run_stage("solve_rooms", solve_rooms, use_chance=False)
+    if solver is None or accepted_layout is None:
+        raise RuntimeError("room solver did not produce a layout")
+
+    if generation_hooks is not None:
+        p.run_stage(
+            "after_room_layout",
+            generation_hooks.after_room_layout,
+            accepted_layout,
+            use_chance=False,
+            gc=False,
+        )
+
+    if layout_only:
+        p.save_results(output_folder / "pipeline_coarse.csv")
+        return accepted_layout
 
     def solve_stage_name(stage_name: str, group: str, **kwargs):
-        assigments = greedy.iterate_assignments(
+        assignment_total = sum(
+            1
+            for _ in greedy.iterate_assignments(
+                stages[stage_name], state, all_vars, limits
+            )
+        )
+        assignments = greedy.iterate_assignments(
             stages[stage_name], state, all_vars, limits
         )
-        for i, vars in enumerate(assigments):
+        p._report_progress(
+            "assignment",
+            f"solve_{group}",
+            assignment_stage=stage_name,
+            completed=0,
+            total=assignment_total,
+        )
+        for i, vars in enumerate(assignments):
+            assignment_name = f"{stage_name}_{i}"
+
+            def report_annealing(completed, total):
+                p._report_progress(
+                    "annealing",
+                    f"solve_{group}",
+                    assignment_stage=stage_name,
+                    assignment=assignment_name,
+                    assignment_completed=i,
+                    assignment_total=assignment_total,
+                    completed=completed,
+                    total=total,
+                )
+
             solver.solve_objects(
                 consgraph,
                 stages[stage_name],
                 vars,
                 n_steps=overrides[f"solve_steps_{group}"],
-                desc=f"{stage_name}_{i}",
+                desc=assignment_name,
                 abort_unsatisfied=overrides.get(f"abort_unsatisfied_{group}", False),
+                progress_callback=report_annealing,
                 **kwargs,
+            )
+            p._report_progress(
+                "assignment",
+                f"solve_{group}",
+                assignment_stage=stage_name,
+                assignment=assignment_name,
+                completed=i + 1,
+                total=assignment_total,
             )
 
     def solve_large():
@@ -213,11 +363,16 @@ def compose_indoors(output_folder: Path, scene_seed: int, **overrides):
 
     p.run_stage("solve_large", solve_large, use_chance=False, default=state)
 
-    solved_rooms = [
-        state.objs[assignment[cu.variable_room]].obj
-        for assignment in greedy.iterate_assignments(
+    solved_assignments = list(
+        greedy.iterate_assignments(
             stages["on_floor_freestanding"], state, [cu.variable_room], limits
         )
+    )
+    solved_room_ids = [
+        assignment[cu.variable_room] for assignment in solved_assignments
+    ]
+    solved_rooms = [
+        state.objs[room_id].obj for room_id in solved_room_ids
     ]
     solved_bound_points = np.concatenate([butil.bounds(r) for r in solved_rooms])
     solved_bbox = (
@@ -416,6 +571,29 @@ def compose_indoors(output_folder: Path, scene_seed: int, **overrides):
         rooms_split["ceiling"].objects,
         use_chance=False,
     )
+
+    if generation_hooks is not None:
+        context = IndoorGenerationContext(
+            output_folder=output_folder,
+            scene_seed=scene_seed,
+            state=state,
+            solver=solver,
+            terrain=terrain,
+            terrain_mesh=terrain_mesh,
+            camera_rigs=camera_rigs,
+            solved_rooms=solved_rooms,
+            solved_room_ids=solved_room_ids,
+            room_objects=room_objs,
+            nonroom_objects=nonroom_objs,
+            rooms_split=rooms_split,
+        )
+        p.run_stage(
+            "after_population",
+            generation_hooks.after_population,
+            context,
+            use_chance=False,
+            gc=False,
+        )
 
     # state.print()
     state.to_json(output_folder / "solve_state.json")

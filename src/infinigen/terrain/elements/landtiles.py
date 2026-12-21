@@ -26,7 +26,18 @@ from infinigen.core.util.random import random_general as rg
 from infinigen.terrain.assets.landtiles import assets_to_data, landtile_asset
 from infinigen.terrain.utils import random_int, random_int_large
 
+from .asset_generation import generate_assets
 from .core import Element
+
+
+def _create_landtile_asset(task):
+    folder, tile, device, seed = task
+    with FixedSeed(seed):
+        landtile_asset(folder, tile, device=device)
+
+
+def _generate_landtile_assets(tasks, asset_workers):
+    generate_assets(tasks, _create_landtile_asset, asset_workers)
 
 
 def none_to_0(x):
@@ -195,21 +206,25 @@ class LandTiles(Element):
         self,
         on_the_fly_instances=5,
         reused_instances=0,
+        asset_workers=5,
     ):
         asset_paths = []
         if on_the_fly_instances > 0:
+            tasks = []
             for t, tile in enumerate(self.tiles):
                 for i in range(on_the_fly_instances):
-                    if not (
-                        self.on_the_fly_asset_folder / tile / str(i) / AssetFile.Finish
-                    ).exists():
+                    folder = self.on_the_fly_asset_folder / tile / str(i)
+                    if not (folder / AssetFile.Finish).exists():
                         logging.info(f"creating {tile} #{i}")
-                        with FixedSeed(int_hash(("LandTiles", self.assets_seed, t, i))):
-                            landtile_asset(
-                                self.on_the_fly_asset_folder / tile / f"{i}",
+                        tasks.append(
+                            (
+                                folder,
                                 tile,
-                                device=self.device,
+                                self.device,
+                                int_hash(("LandTiles", self.assets_seed, t, i)),
                             )
+                        )
+            _generate_landtile_assets(tasks, asset_workers)
         for tile in self.tiles:
             for i in range(on_the_fly_instances):
                 asset_paths.append(self.on_the_fly_asset_folder / tile / f"{i}")

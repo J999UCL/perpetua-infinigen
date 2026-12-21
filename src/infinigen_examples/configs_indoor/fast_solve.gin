@@ -9,4 +9,10 @@ compose_indoors.solve_steps_large = 100
 compose_indoors.solve_steps_medium = 40
 compose_indoors.solve_steps_small = 5
 
-compose_indoors.terrain_enabled = False
+compose_indoors.terrain_enabled = True
+
+compose_indoors.layout_validation_mode = "multi"
+compose_indoors.layout_validation_max_attempts = 20
+compose_indoors.layout_minimum_area_m2 = 40.0
+compose_indoors.layout_minimum_expressive_fraction = 0.20
+compose_indoors.layout_expressive_clearance_m = 1.25

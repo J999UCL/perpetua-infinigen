@@ -5,6 +5,7 @@
 
 import logging
 import re
+import time
 
 import bpy
 import gin
@@ -24,6 +25,11 @@ from infinigen.core.util import blender as butil
 from .factory import AssetFactory
 
 logger = logging.getLogger(__name__)
+
+
+def _report_progress(progress_callback, event, phase, **details):
+    if progress_callback is not None:
+        progress_callback(event, phase, **details)
 
 
 def objects_to_grid(objects, spacing):
@@ -154,30 +160,85 @@ def filter_populate_targets(
     dist_cull: float,
     vis_cull: float,
     verbose: bool,
+    visibility_evaluator=None,
+    progress_callback=None,
 ) -> list[tuple[bpy.types.Object, float, float]]:
-    if verbose:
-        placeholders = tqdm(placeholders)
+    placeholders = list(placeholders)
+    iterator = tqdm(placeholders) if verbose else placeholders
 
-    results = []
-
-    for i, p in enumerate(placeholders):
+    extraction_started = time.perf_counter()
+    _report_progress(
+        progress_callback,
+        "start",
+        "visibility.extract_placeholder_points",
+        placeholder_count=len(placeholders),
+    )
+    placeholder_points = []
+    offsets = [0]
+    for p in iterator:
         classname, *_ = parse_asset_name(p.name)
-
         if classname is None:
             raise ValueError(f"Could not parse {p.name=}, got {classname=}")
+        points = get_placeholder_points(p)
+        placeholder_points.append(points)
+        offsets.append(offsets[-1] + len(points))
 
-        mask, min_dists, min_vis_dists = split_in_view.compute_inview_distances(
-            get_placeholder_points(p),
-            cameras,
-            dist_max=dist_cull,
-            vis_margin=vis_cull,
-            verbose=False,
+    if not placeholder_points:
+        _report_progress(
+            progress_callback,
+            "finish",
+            "visibility.extract_placeholder_points",
+            placeholder_count=0,
+            point_count=0,
+            wall_seconds=time.perf_counter() - extraction_started,
         )
+        return []
+    packed_points = np.concatenate(placeholder_points, axis=0)
+    _report_progress(
+        progress_callback,
+        "finish",
+        "visibility.extract_placeholder_points",
+        placeholder_count=len(placeholders),
+        point_count=len(packed_points),
+        wall_seconds=time.perf_counter() - extraction_started,
+    )
+    frustum_started = time.perf_counter()
+    _report_progress(
+        progress_callback,
+        "start",
+        "visibility.frustum",
+        point_count=len(packed_points),
+    )
+    mask, min_dists, min_vis_dists = split_in_view.compute_inview_distances(
+        packed_points,
+        cameras,
+        dist_max=dist_cull,
+        vis_margin=vis_cull,
+        verbose=False,
+        visibility_evaluator=visibility_evaluator,
+    )
+    _report_progress(
+        progress_callback,
+        "finish",
+        "visibility.frustum",
+        point_count=len(packed_points),
+        visible_point_count=int(mask.sum()),
+        wall_seconds=time.perf_counter() - frustum_started,
+    )
 
-        dist = min_dists.min()
-        vis_dist = min_vis_dists.min()
+    reduction_started = time.perf_counter()
+    _report_progress(progress_callback, "start", "visibility.reduce")
+    results = []
+    for index, p in enumerate(placeholders):
+        start, end = offsets[index], offsets[index + 1]
+        placeholder_mask = mask[start:end]
+        placeholder_dists = min_dists[start:end]
+        placeholder_vis_dists = min_vis_dists[start:end]
 
-        if not mask.any():
+        dist = placeholder_dists.min()
+        vis_dist = placeholder_vis_dists.min()
+
+        if not placeholder_mask.any():
             logger.debug(
                 f"{p.name=} culled, not in view of any camera. {dist=} {vis_dist=}"
             )
@@ -185,6 +246,15 @@ def filter_populate_targets(
 
         results.append((p, dist, vis_dist))
 
+    _report_progress(
+        progress_callback,
+        "finish",
+        "visibility.reduce",
+        placeholder_count=len(placeholders),
+        accepted_count=len(results),
+        rejected_count=len(placeholders) - len(results),
+        wall_seconds=time.perf_counter() - reduction_started,
+    )
     return results
 
 
@@ -197,6 +267,8 @@ def populate_collection(
     vis_cull=None,
     verbose=True,
     cache_system=None,
+    visibility_evaluator=None,
+    progress_callback=None,
     **asset_kwargs,
 ):
     if asset_col_target is None:
@@ -206,8 +278,21 @@ def populate_collection(
 
     if cameras is not None:
         logger.info(f"Checking visibility for {placeholder_col.name=}")
+        visibility_started = time.perf_counter()
         targets = filter_populate_targets(
-            placeholders, cameras, dist_cull, vis_cull, verbose
+            placeholders,
+            cameras,
+            dist_cull,
+            vis_cull,
+            verbose,
+            visibility_evaluator=visibility_evaluator,
+            progress_callback=progress_callback,
+        )
+        logger.info(
+            "Visibility cull %s: %d placeholders in %.2fs",
+            placeholder_col.name,
+            len(placeholders),
+            time.perf_counter() - visibility_started,
         )
     else:
         targets = [(p, detail.scatter_res_distance(), 0) for p in placeholders]
@@ -216,6 +301,14 @@ def populate_collection(
         f"Populating {len(targets)} placeholders for {factory=} out of {len(placeholders)} total"
     )
 
+    spawn_started = time.perf_counter()
+    _report_progress(
+        progress_callback,
+        "start",
+        "population.spawn_assets",
+        factory=factory.__class__.__name__,
+        accepted_placeholder_count=len(targets),
+    )
     all_objs = []
     updated_pholders = []
 
@@ -262,6 +355,14 @@ def populate_collection(
     asset_col_target.hide_viewport = False
     factory.finalize_assets([r for i, r in all_objs])
     asset_col_target.hide_viewport = True
+    _report_progress(
+        progress_callback,
+        "finish",
+        "population.spawn_assets",
+        factory=factory.__class__.__name__,
+        asset_count=len(all_objs),
+        wall_seconds=time.perf_counter() - spawn_started,
+    )
 
     return all_objs, updated_pholders
 
@@ -273,6 +374,8 @@ def populate_all(
     dist_cull=200,
     vis_cull=0,
     cache_system=None,
+    visibility_evaluator=None,
+    progress_callback=None,
     **kwargs,
 ):
     """
@@ -283,14 +386,24 @@ def populate_all(
 
     """
 
+    collections = [
+        col
+        for col in bpy.data.collections
+        if (match := re.fullmatch("placeholders:((.*)\\((\\d*)\\))", col.name))
+        and match.group(2) == factory_class.__name__
+    ]
+    _report_progress(
+        progress_callback,
+        "start",
+        "population.collections",
+        factory=factory_class.__name__,
+        collection_count=len(collections),
+    )
     results = []
-    for col in bpy.data.collections:
+    for col in collections:
         if not (match := re.fullmatch("placeholders:((.*)\((\d*)\))", col.name)):
             continue
         full_repr, classname, fac_seed = match.groups()
-
-        if classname != factory_class.__name__:
-            continue
 
         asset_target_col = butil.get_collection(f"unique_assets:{full_repr}")
         asset_target_col.hide_viewport = False
@@ -311,9 +424,20 @@ def populate_all(
             dist_cull=dist_cull,
             vis_cull=vis_cull,
             cache_system=cache_system,
+            visibility_evaluator=visibility_evaluator,
+            progress_callback=progress_callback,
         )
         results.append((fac_seed, pholders, new_assets))
 
+    _report_progress(
+        progress_callback,
+        "finish",
+        "population.collections",
+        factory=factory_class.__name__,
+        collection_count=len(collections),
+        populated_collection_count=len(results),
+        asset_count=sum(len(items[2]) for items in results),
+    )
     return results
 
 

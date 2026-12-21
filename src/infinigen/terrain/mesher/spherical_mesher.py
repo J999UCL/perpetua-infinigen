@@ -43,8 +43,12 @@ class SphericalMesher:
         bounds,
         r_min=1,
         complete_depth_test=True,
+        camera_cache=None,
     ):
-        full_info, self.cam_pose, self.fov, self.H, self.W, _ = get_caminfo(cameras)
+        full_info, self.cam_pose, self.fov, self.H, self.W, _ = get_caminfo(
+            cameras,
+            camera_cache=camera_cache,
+        )
         cams = full_info[0]
         assert self.fov[0] < np.pi / 2 and self.fov[1] < np.pi / 2, (
             '`mesher_backend=SphericalMesher` does not support larger-than-90-degree fov yet. Please add `fine_terrain.mesher_backend = "OcMesher"` to your gin config.'
@@ -79,8 +83,9 @@ class OpaqueSphericalMesher(SphericalMesher):
         upscale1=2,
         upscale2=4,
         r_lengthen=1,
+        camera_cache=None,
     ):
-        SphericalMesher.__init__(self, cameras, bounds)
+        SphericalMesher.__init__(self, cameras, bounds, camera_cache=camera_cache)
         inview_upscale_coarse = upscale1
         inview_upscale_fine = upscale1 * upscale2
         outview_upscale = 1
@@ -179,9 +184,11 @@ class TransparentSphericalMesher(SphericalMesher):
         inv_scale=8,
         r_lengthen=3,
         camera_annotation_frames=None,
+        camera_cache=None,
     ):
-        SphericalMesher.__init__(self, cameras, bounds)
+        SphericalMesher.__init__(self, cameras, bounds, camera_cache=camera_cache)
         self.cameras = cameras
+        self.camera_cache = camera_cache
         self.camera_annotation_frames = camera_annotation_frames
         assert bool(base_90d_resolution is None) ^ bool(pixels_per_cube is None)
         if base_90d_resolution is None:
@@ -231,5 +238,10 @@ class TransparentSphericalMesher(SphericalMesher):
             mesh = self.mesher(kernels)
             if self.camera_annotation_frames is not None:
                 s, e = self.camera_annotation_frames
-                mesh.camera_annotation(self.cameras, s, e)
+                mesh.camera_annotation(
+                    self.cameras,
+                    s,
+                    e,
+                    camera_cache=self.camera_cache,
+                )
             return mesh

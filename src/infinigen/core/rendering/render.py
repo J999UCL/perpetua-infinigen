@@ -10,7 +10,9 @@
 import json
 import logging
 import os
+import re
 import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Literal
 
@@ -41,6 +43,19 @@ from infinigen.tools.suffixes import get_suffix
 TRANSPARENT_SHADERS = {Nodes.TranslucentBSDF, Nodes.TransparentBSDF}
 
 logger = logging.getLogger(__name__)
+RGBD_SEQUENCE_NODE_TAG = "infinigen_rgbd_sequence"
+MULTIVIEW_CAMERA_PATTERN = re.compile(r"^(?P<base>.+)(?P<suffix>_View(?P<index>\d+))$")
+
+
+def set_deterministic_pass_indices():
+    """Assign stable IndexOB values and return the matching lookup table."""
+    objects = sorted(
+        (obj for obj in bpy.context.view_layer.objects if not obj.hide_render),
+        key=lambda obj: obj.name,
+    )
+    for index, obj in enumerate(objects, start=1):
+        obj.pass_index = index
+    return ["none", *(obj.name for obj in objects)]
 
 
 def remove_translucency():
@@ -437,6 +452,296 @@ def configure_compositor(
         passes_to_save=passes_to_save,
         saving_ground_truth=flat_shading,
     )
+
+
+def configure_rgbd_compositor(
+    frames_folder: Path,
+    output_passes=("rgb", "depth", "object_index"),
+):
+    """Configure Infinigen's beauty image plus numeric depth and object IDs."""
+    scene = bpy.context.scene
+    scene.use_nodes = True
+    nw = NodeWrangler(scene.node_tree)
+    for node in list(nw.nodes):
+        if node.get(RGBD_SEQUENCE_NODE_TAG, False):
+            nw.nodes.remove(node)
+    view_layer = scene.view_layers["ViewLayer"]
+    view_layer.use_pass_z = "depth" in output_passes
+    view_layer.use_pass_object_index = "object_index" in output_passes
+    render_layers = nw.new_node(Nodes.RenderLayers)
+    render_layers[RGBD_SEQUENCE_NODE_TAG] = True
+
+    file_slots = []
+    if "rgb" in output_passes:
+        beauty = compositor_postprocessing(
+            nw,
+            source=render_layers.outputs["Image"],
+            show=False,
+            color_correct=False,
+            distort=0,
+            glare=False,
+        )
+        jpeg_output = nw.new_node(
+            Nodes.OutputFile,
+            attrs={
+                "base_path": str(frames_folder),
+                "format.file_format": "JPEG",
+                "format.color_mode": "RGB",
+                "format.quality": 95,
+            },
+        )
+        jpeg_output[RGBD_SEQUENCE_NODE_TAG] = True
+        jpeg_output.format.views_format = "INDIVIDUAL"
+        jpeg_slot = jpeg_output.file_slots[0]
+        jpeg_slot.path = "####"
+        nw.links.new(beauty, jpeg_output.inputs[0])
+        file_slots.append(jpeg_slot)
+
+    numeric_passes = {
+        "depth": ("depth_", "Depth"),
+        "object_index": ("object_", "IndexOB"),
+    }
+    for pass_name in output_passes:
+        if pass_name not in numeric_passes:
+            continue
+        prefix, socket_name = numeric_passes[pass_name]
+        output = nw.new_node(
+            Nodes.OutputFile,
+            attrs={
+                "base_path": str(frames_folder),
+                "format.file_format": "OPEN_EXR",
+                "format.color_mode": "RGB",
+                "format.color_depth": "32",
+                "format.exr_codec": "ZIP",
+            },
+        )
+        output[RGBD_SEQUENCE_NODE_TAG] = True
+        output.format.views_format = "INDIVIDUAL"
+        slot = output.file_slots[0]
+        slot.path = f"{prefix}####"
+        nw.links.new(render_layers.outputs[socket_name], output.inputs[0])
+        file_slots.append(slot)
+
+    return tuple(file_slots)
+
+
+def _configure_sequence_denoising(
+    denoise: Literal["NONE", "OPTIX", "OPENIMAGEDENOISE"],
+):
+    scene = bpy.context.scene
+    if denoise == "NONE":
+        scene.cycles.use_denoising = False
+        return
+    if denoise not in {"OPTIX", "OPENIMAGEDENOISE"}:
+        raise ValueError(f"Unsupported Cycles denoiser {denoise!r}")
+    scene.cycles.denoiser = denoise
+    if denoise == "OPENIMAGEDENOISE":
+        scene.cycles.denoising_use_gpu = True
+        scene.cycles.denoising_quality = "BALANCED"
+    scene.cycles.use_denoising = True
+
+
+def _configure_multiview_cameras(cameras: Sequence[bpy.types.Object]):
+    camera_views = []
+    camera_base = None
+    for camera in cameras:
+        match = MULTIVIEW_CAMERA_PATTERN.fullmatch(camera.name)
+        if match is None:
+            raise ValueError(
+                f"Multi-View camera {camera.name!r} must end in '_ViewN'"
+            )
+        if camera.type != "CAMERA":
+            raise TypeError(f"Multi-View object {camera.name!r} is not a camera")
+        base = match.group("base")
+        if camera_base is None:
+            camera_base = base
+        elif camera_base != base:
+            raise ValueError("Multi-View cameras must share the same name base")
+        camera_views.append((int(match.group("index")), camera, match.group("suffix")))
+
+    if not camera_views:
+        raise ValueError("At least one Multi-View camera is required")
+    camera_views.sort(key=lambda item: item[0])
+    if len({index for index, _, _ in camera_views}) != len(camera_views):
+        raise ValueError("Multi-View camera indices must be unique")
+
+    scene = bpy.context.scene
+    scene.render.use_multiview = True
+    scene.render.views_format = "MULTIVIEW"
+    render_views = scene.render.views
+    while len(render_views) < len(camera_views):
+        render_views.new(f"__infinigen_view_{len(render_views)}")
+    for index, render_view in enumerate(render_views):
+        render_view.name = f"__infinigen_view_{index}"
+        render_view.use = False
+    for render_view, (_, _, suffix) in zip(render_views, camera_views, strict=False):
+        render_view.name = suffix.removeprefix("_")
+        render_view.camera_suffix = suffix
+        render_view.file_suffix = suffix
+        render_view.use = True
+    scene.camera = camera_views[0][1]
+    return [(camera, suffix) for _, camera, suffix in camera_views]
+
+
+def _capture_camera_parameters(cameras: Sequence[bpy.types.Object]):
+    scene = bpy.context.scene
+    cv_axes = np.diag((1.0, -1.0, -1.0, 1.0))
+    return {
+        camera.name: (
+            np.asarray(
+                cam_util.camera.get_calibration_matrix_K_from_blender(camera.data),
+                dtype=np.float32,
+            ),
+            np.asarray(camera.matrix_world, dtype=np.float32) @ cv_axes,
+            (scene.render.resolution_y, scene.render.resolution_x),
+        )
+        for camera in cameras
+    }
+
+
+def _multiview_frame_outputs(
+    output_root: Path,
+    camera_views,
+    frame: int,
+    output_passes,
+):
+    specifications = {
+        "rgb": ("", ".jpg"),
+        "depth": ("depth_", ".exr"),
+        "object_index": ("object_", ".exr"),
+    }
+    frame_outputs = {}
+    for camera, suffix in camera_views:
+        camera_root = output_root / camera.name
+        camera_root.mkdir(parents=True, exist_ok=True)
+        outputs = {}
+        for pass_name in output_passes:
+            prefix, extension = specifications[pass_name]
+            source = output_root / f"{prefix}{frame:04d}{suffix}{extension}"
+            destination = camera_root / f"{prefix}{frame:04d}{extension}"
+            if not source.is_file():
+                raise RuntimeError(f"Multi-View render did not produce {source}")
+            source.replace(destination)
+            outputs[pass_name] = destination
+        frame_outputs[camera.name] = outputs
+    return frame_outputs
+
+
+def render_rgbd_multiview_sequence(
+    cameras: Sequence[bpy.types.Object],
+    output_root,
+    frame_start: int,
+    frame_end: int,
+    resolution: tuple[int, int],
+    samples: int,
+    min_samples: int,
+    device: str = "OPTIX",
+    denoise: Literal["NONE", "OPTIX", "OPENIMAGEDENOISE"] = "OPENIMAGEDENOISE",
+    displacement: Literal["DISPLACEMENT", "BUMP", "BOTH", "NONE"] = "BUMP",
+    output_passes=("rgb", "depth", "object_index"),
+    persistent_data=True,
+    excludes=(),
+    on_frame_complete: Callable[[int, dict], None] | None = None,
+):
+    """Render all cameras through one native Blender Multi-View call per frame.
+
+    Cameras must share a base name and end in ``_ViewN``. Outputs are normalized
+    into one directory per camera. Camera poses use the same OpenCV
+    camera-to-world convention as :func:`save_camera_parameters`.
+    """
+    if frame_end < frame_start:
+        raise ValueError("frame_end must be greater than or equal to frame_start")
+    if min_samples < 1 or samples < min_samples:
+        raise ValueError("samples must be positive and at least min_samples")
+    supported_passes = {"rgb", "depth", "object_index"}
+    if not output_passes or not set(output_passes) <= supported_passes:
+        raise ValueError(
+            f"output_passes must be a non-empty subset of {supported_passes}"
+        )
+
+    output_root = Path(output_root)
+    output_root.mkdir(parents=True, exist_ok=True)
+    camera_views = _configure_multiview_cameras(tuple(cameras))
+    ordered_cameras = tuple(camera for camera, _ in camera_views)
+    scene = bpy.context.scene
+    scene.render.engine = "CYCLES"
+    scene.frame_start = frame_start
+    scene.frame_end = frame_end
+    scene.render.resolution_x, scene.render.resolution_y = resolution
+    scene.render.resolution_percentage = 100
+    for camera in ordered_cameras:
+        camera.data.sensor_height = camera.data.sensor_width * (
+            scene.render.resolution_y / scene.render.resolution_x
+        )
+    scene.render.use_persistent_data = persistent_data
+    scene.render.use_motion_blur = False
+    scene.cycles.samples = samples
+    scene.cycles.adaptive_min_samples = min_samples
+    scene.cycles.debug_use_spatial_splits = False
+    scene.cycles.debug_use_compact_bvh = False
+
+    for exclude in excludes:
+        bpy.data.objects[exclude].hide_render = True
+
+    init.configure_cycles_devices(
+        use_gpu=device != "CPU",
+        device_type=device,
+    )
+    _configure_sequence_denoising(denoise)
+    set_displacement_mode(displacement)
+
+    if "object_index" in output_passes:
+        object_names = set_deterministic_pass_indices()
+        (output_root / "object-index-table.json").write_text(
+            json.dumps(object_names, indent=2) + "\n"
+        )
+    configure_rgbd_compositor(output_root, output_passes)
+
+    calibration = {
+        camera.name: {"K": [], "T": [], "HW": []} for camera in ordered_cameras
+    }
+    for frame in range(frame_start, frame_end + 1):
+        scene.frame_set(frame)
+        bpy.context.view_layer.update()
+        for camera_name, values in _capture_camera_parameters(
+            ordered_cameras
+        ).items():
+            for key, value in zip(("K", "T", "HW"), values, strict=True):
+                calibration[camera_name][key].append(value)
+        with Timer(f"Actual RGB-D Multi-View rendering frame {frame}"):
+            bpy.ops.render.render(write_still=False)
+        frame_outputs = _multiview_frame_outputs(
+            output_root, camera_views, frame, output_passes
+        )
+        if on_frame_complete is not None:
+            on_frame_complete(frame, frame_outputs)
+
+    outputs = {"cameras": {}}
+    frames = range(frame_start, frame_end + 1)
+    for camera in ordered_cameras:
+        camera_root = output_root / camera.name
+        camera_path = camera_root / "camera.npz"
+        np.savez(
+            camera_path,
+            K=np.stack(calibration[camera.name]["K"]),
+            T=np.asarray(calibration[camera.name]["T"], dtype=np.float32),
+            HW=np.asarray(calibration[camera.name]["HW"], dtype=np.int32),
+        )
+        camera_outputs = {"camera": camera_path}
+        for pass_name, prefix, extension in (
+            ("rgb", "", ".jpg"),
+            ("depth", "depth_", ".exr"),
+            ("object_index", "object_", ".exr"),
+        ):
+            if pass_name in output_passes:
+                camera_outputs[pass_name] = [
+                    camera_root / f"{prefix}{frame:04d}{extension}"
+                    for frame in frames
+                ]
+        outputs["cameras"][camera.name] = camera_outputs
+    if "object_index" in output_passes:
+        outputs["object_index_table"] = output_root / "object-index-table.json"
+    return outputs
 
 
 def _unlink_material_displacement_output(material: bpy.types.Material):

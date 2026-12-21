@@ -40,7 +40,9 @@ def object_to_vertex_attributes(obj, specified=None, skip_internal=True):
                 len(obj.data.vertices) * ATTRTYPE_DIMS[type_key], dtype=np.float32
             )
             obj.data.attributes[attr].data.foreach_get(ATTRTYPE_FIELDS[type_key], tmp)
-            vertex_attributes[attr] = tmp.reshape((len(obj.data.vertices), -1))
+            vertex_attributes[attr] = tmp.reshape(
+                (len(obj.data.vertices), ATTRTYPE_DIMS[type_key])
+            )
     return vertex_attributes
 
 
@@ -57,7 +59,9 @@ def object_to_face_attributes(obj, specified=None, skip_internal=True):
                 len(obj.data.polygons) * ATTRTYPE_DIMS[type_key], dtype=np.float32
             )
             obj.data.attributes[attr].data.foreach_get(ATTRTYPE_FIELDS[type_key], tmp)
-            face_attributes[attr] = tmp.reshape((len(obj.data.polygons), -1))
+            face_attributes[attr] = tmp.reshape(
+                (len(obj.data.polygons), ATTRTYPE_DIMS[type_key])
+            )
     return face_attributes
 
 
@@ -375,20 +379,23 @@ class Mesh:
                     )
         return Mesh(vertices=verts, faces=faces, vertex_attributes=vertex_attributes)
 
-    def camera_annotation(self, cameras, fs, fe, relax=0.01):
+    def camera_annotation(self, cameras, fs, fe, relax=0.01, camera_cache=None):
         cam_poses = []
         coords_trans_matrix = np.array(
             [[1, 0, 0, 0], [0, -1, 0, 0], [0, 0, -1, 0], [0, 0, 0, 1]]
         )
-        fc = bpy.context.scene.frame_current
-        for f in range(fs, fe + 1):
-            bpy.context.scene.frame_set(f)
-            for cam in cameras:
-                cam_pose = np.array(cam.matrix_world)
-                cam_pose = np.dot(np.array(cam_pose), coords_trans_matrix)
-                cam_poses.append(cam_pose)
-                fov_rad = cam.data.angle
-        bpy.context.scene.frame_set(fc)
+        if camera_cache is None:
+            fc = bpy.context.scene.frame_current
+            for f in range(fs, fe + 1):
+                bpy.context.scene.frame_set(f)
+                for cam in cameras:
+                    cam_pose = np.array(cam.matrix_world)
+                    cam_pose = np.dot(np.array(cam_pose), coords_trans_matrix)
+                    cam_poses.append(cam_pose)
+                    fov_rad = cam.data.angle
+            bpy.context.scene.frame_set(fc)
+        else:
+            cam_poses, fov_rad = camera_cache.annotation_poses(cameras, fs, fe)
 
         H, W = (
             bpy.context.scene.render.resolution_y,
@@ -444,32 +451,44 @@ def write_attributes(elements, mesh=None, meshes=[]):
     if mesh is not None:
         returns = []
         N = len(mesh.vertices)
-        for element in elements:
-            ret = element(mesh.vertices)
-            returns.append(ret)
-        surface_element = np.stack([ret[Vars.SDF] for ret in returns], -1).argmin(
-            axis=-1
-        )
+        if N == 0:
+            attributes = {
+                attribute: np.zeros(0, dtype=np.float32)
+                for element in elements
+                for attribute in element.attributes
+            }
+            if any(hasattr(element, "tag") for element in elements):
+                attributes[Attributes.ElementTag] = np.zeros(0, dtype=np.int32)
+            mesh.vertex_attributes = attributes
+        else:
+            for element in elements:
+                ret = element(mesh.vertices)
+                returns.append(ret)
+            surface_element = np.stack(
+                [ret[Vars.SDF] for ret in returns], -1
+            ).argmin(axis=-1)
 
-        attributes = {}
-        for i in range(n_elements):
-            if hasattr(elements[i], "tag"):
-                returns[i][Attributes.ElementTag] = (
-                    np.zeros(N, dtype=np.int32) + elements[i].tag
-                )
-            for output in returns[i]:
-                if output == Vars.SDF or output == Vars.Offset:
-                    continue
-                if returns[i][output].ndim == 1:
-                    returns[i][output] *= surface_element == i
-                else:
-                    returns[i][output] *= (surface_element == i).reshape((-1, 1))
+            attributes = {}
+            for i in range(n_elements):
+                if hasattr(elements[i], "tag"):
+                    returns[i][Attributes.ElementTag] = (
+                        np.zeros(N, dtype=np.int32) + elements[i].tag
+                    )
+                for output in returns[i]:
+                    if output == Vars.SDF or output == Vars.Offset:
+                        continue
+                    if returns[i][output].ndim == 1:
+                        returns[i][output] *= surface_element == i
+                    else:
+                        returns[i][output] *= (surface_element == i).reshape(
+                            (-1, 1)
+                        )
 
-                if output not in attributes:
-                    attributes[output] = returns[i][output]
-                else:
-                    attributes[output] += returns[i][output]
-        mesh.vertex_attributes = attributes
+                    if output not in attributes:
+                        attributes[output] = returns[i][output]
+                    else:
+                        attributes[output] += returns[i][output]
+            mesh.vertex_attributes = attributes
     if meshes != []:
         assert len(meshes) == n_elements
         for i in range(n_elements):

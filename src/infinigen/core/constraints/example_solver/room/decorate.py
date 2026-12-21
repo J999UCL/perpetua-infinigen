@@ -351,7 +351,10 @@ def populate_doors(
     door_chance=1,
     casing_chance=0.0,
     all_open=False,
+    all_closed=False,
 ):
+    if all_open and all_closed:
+        raise ValueError("all_open and all_closed are mutually exclusive")
     factories = [
         random_door_factory()(np.random.randint(1e7), constants=constants)
         for _ in range(3)
@@ -372,7 +375,9 @@ def populate_doors(
         for j in np.nonzero(indices == i)[0]:
             if uniform() > door_chance:
                 continue
-            if all_open:
+            if all_closed:
+                rot_z = 0.0
+            elif all_open:
                 rot_z = uniform(0.93, 1.93)
             else:
                 rot_p = uniform()

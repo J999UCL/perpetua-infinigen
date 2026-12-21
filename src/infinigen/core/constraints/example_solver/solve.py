@@ -135,9 +135,18 @@ class Solver:
         weights = np.array([s if isinstance(s, (float, int)) else s(t) for s in scheds])
         return np.random.choice(funcs, p=weights / weights.sum())
 
-    def solve_rooms(self, scene_seed, consgraph: "cl.Problem", filter: "r.Domain"):
+    def solve_rooms(
+        self,
+        scene_seed,
+        consgraph: "cl.Problem",
+        filter: "r.Domain",
+        progress_callback=None,
+    ):
         self.state, _, _ = self.room_solver_fn(
-            scene_seed, consgraph, self.floor_plan
+            scene_seed,
+            consgraph,
+            self.floor_plan,
+            progress_callback=progress_callback,
         ).solve()
         return self.state
 
@@ -153,6 +162,7 @@ class Solver:
         print_bounds: bool = False,
         restrict_moves: list[str] = None,
         addition_weight_scalar: float = 1.0,
+        progress_callback=None,
     ):
         moves = self._configure_move_weights(
             restrict_moves, addition_weight_scalar=addition_weight_scalar
@@ -192,9 +202,17 @@ class Solver:
 
         self.optim.reset(max_iters=n_steps)
         ra = trange(n_steps) if self.optim.print_report_freq == 0 else range(n_steps)
+        progress_interval = max(1, (n_steps + 19) // 20)
+        if progress_callback is not None:
+            progress_callback(0, n_steps)
         for j in ra:
             move_gen = self.choose_move_type(moves, j, n_steps)
             self.optim.step(consgraph, self.state, move_gen, filter_domain)
+            completed = j + 1
+            if progress_callback is not None and (
+                completed == n_steps or completed % progress_interval == 0
+            ):
+                progress_callback(completed, n_steps)
 
         logger.info(
             f"Finished solving {desc_full}, added {len(self.state.objs) - n_start} "

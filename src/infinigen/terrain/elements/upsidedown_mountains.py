@@ -26,7 +26,15 @@ from infinigen.terrain.assets.upsidedown_mountains import (
 )
 from infinigen.terrain.utils import random_int, random_int_large
 
+from .asset_generation import generate_assets
 from .core import Element
+
+
+def _create_upsidedown_mountains_asset(task):
+    folder, device, seed = task
+    with FixedSeed(seed):
+        logging.info(f"creating upsidedown_mountains asset {folder.name}")
+        upsidedown_mountains_asset(folder, device=device)
 
 
 @gin.configurable
@@ -86,20 +94,22 @@ class UpsidedownMountains(Element):
         self,
         on_the_fly_instances=5,
         reused_instances=0,
+        asset_workers=5,
     ):
         asset_paths = []
         if on_the_fly_instances > 0:
+            tasks = []
             for i in range(on_the_fly_instances):
-                if not (
-                    self.on_the_fly_asset_folder / str(i) / AssetFile.Finish
-                ).exists():
-                    with FixedSeed(
-                        int_hash(("UpsidedownMountains", self.assets_seed, i))
-                    ):
-                        logging.info(f"creating upsidedown_mountains #{i}")
-                        upsidedown_mountains_asset(
-                            self.on_the_fly_asset_folder / f"{i}", device=self.device
+                folder = self.on_the_fly_asset_folder / f"{i}"
+                if not (folder / AssetFile.Finish).exists():
+                    tasks.append(
+                        (
+                            folder,
+                            self.device,
+                            int_hash(("UpsidedownMountains", self.assets_seed, i)),
                         )
+                    )
+            generate_assets(tasks, _create_upsidedown_mountains_asset, asset_workers)
         for i in range(on_the_fly_instances):
             asset_paths.append(self.on_the_fly_asset_folder / f"{i}")
         if reused_instances > 0:
